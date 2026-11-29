@@ -186,9 +186,7 @@ object CloudAsrClient {
         } else {
             "${customTerms.joinToString(", ")}, $universalTerms"
         }
-        val ctxTail = cursorContext.replace("\n", " ").trim().takeLast(120)
-        val withCtx = if (ctxTail.isNotEmpty()) "$combined. Context: $ctxTail" else combined
-        return withCtx.take(800)
+        return combined.take(750)
     }
 
     private fun callGroqWhisper(ctx: Context, wavBytes: ByteArray, model: String, isLivePreview: Boolean, cursorContext: String = "", language: String? = "en"): String {
@@ -244,7 +242,7 @@ object CloudAsrClient {
                 val noSpeech = seg.optDouble("no_speech_prob", 0.0)
                 val avgLogProb = seg.optDouble("avg_logprob", 0.0)
                 val segText = seg.optString("text", "").trim()
-                if (segText.isNotEmpty() && noSpeech <= 0.60 && avgLogProb >= -1.0) {
+                if (segText.isNotEmpty() && noSpeech <= 0.75 && avgLogProb >= -1.6) {
                     kept.add(segText)
                 }
             }
@@ -370,7 +368,7 @@ object CloudAsrClient {
                 append(ctxHint)
                 append("Transcribe ONLY the spoken audio verbatim. The speaker is an Indian doctor speaking natural Hinglish (mixed Hindi and English) with medical terms. ")
                 append("Write Hindi words in natural Romanized Hinglish and English/medical terms in accurate English, add clean periods and commas between sentences, and keep spoken 'um' and 'uh' fillers as-is—NEVER output Devanagari, Korean, Japanese, or other non-Latin scripts. ")
-                append("If the audio is silence, breath, filler, or unintelligible noise, output an empty string. Never invent or repeat example sentences. ")
+                append("Always transcribe audible speech even with background ward noise; output an empty string ONLY if the audio is pure silence or non-speech noise. Never invent or repeat example sentences. ")
                 append("Output ONLY the spoken transcript with zero commentary.")
             }
         } else {
@@ -405,7 +403,7 @@ object CloudAsrClient {
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 9000
-            readTimeout = 12000
+            readTimeout = 16000
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
         }
@@ -426,18 +424,26 @@ object CloudAsrClient {
         return parts.getJSONObject(0).optString("text", "").trim()
     }
 
+    private val NON_SENTENCE_ABBREVS = setOf(
+        "tab", "cap", "inj", "syp", "susp", "oint", "dr", "mr", "mrs", "ms", "st", "no", "vs", "fig", "dept", "pt", "approx"
+    )
+
     private fun capitalizeSentences(input: String): String {
         if (input.isEmpty()) return input
         val sb = StringBuilder(input.length)
         var capNext = true
-        for (ch in input) {
+        for (i in input.indices) {
+            val ch = input[i]
             if (capNext && ch in 'a'..'z') {
                 sb.append(ch.uppercaseChar())
                 capNext = false
             } else {
                 sb.append(ch)
-                if (ch == '.' || ch == '?' || ch == '!' || ch == '\n') {
+                if (ch == '?' || ch == '!' || ch == '\n') {
                     capNext = true
+                } else if (ch == '.') {
+                    val wordBefore = input.substring(0, i).takeLastWhile { it.isLetter() }.lowercase()
+                    capNext = wordBefore !in NON_SENTENCE_ABBREVS
                 } else if (!ch.isWhitespace()) {
                     capNext = false
                 }
@@ -491,12 +497,9 @@ object CloudAsrClient {
             .replace(Regex("\\[[^\\]]*\\]?"), " ")
             .replace(Regex("\\{[^}]*\\}?"), " ")
             .replace(Regex("\\s*[\\]\\}]\\s*"), " ")
-            .replace(Regex("\\b(\\w+)\\b(?:[.,!?\\s]+\\1\\b)+", RegexOption.IGNORE_CASE), "$1")
+            
 
-        val selfCorr = Regex("(?i).*?\\b(?:wait no|sorry i mean|i mean)\\b[,\\s]+(.+)$").find(text)
-        if (selfCorr != null) {
-            text = selfCorr.groupValues[1].trim()
-        }
+
 
         val fullStopChar = if (Prefs.isIndicScriptEngine(engine)) "।" else "."
         text = text
@@ -589,26 +592,25 @@ object CloudAsrClient {
     }
 
     private fun transcribeHinglishBest(ctx: Context, wavBytes: ByteArray, cursorContext: String = ""): String {
-        val groqKey = Prefs.getGroqKey(ctx)
-        if (groqKey.isNotBlank()) {
+        val geminiKey = Prefs.getGeminiKey(ctx)
+        if (geminiKey.isNotBlank()) {
             return try {
-                val stt = callGroqWhisper(ctx, wavBytes, Prefs.getGroqAsrModel(ctx), isLivePreview = false, cursorContext = cursorContext, language = null)
-                if (stt.isNotBlank()) {
-                    if (Prefs.isAiPolishEnabled(ctx)) {
-                        callGroqPolish(ctx, stt, cursorContext, isHinglish = true)
-                    } else {
-                        stt
-                    }
-                } else ""
+                callGeminiIndic(ctx, wavBytes, isHinglish = true, cursorContext = cursorContext)
             } catch (e: Exception) {
-                if (Prefs.getGeminiKey(ctx).isNotBlank()) {
-                    callGeminiIndic(ctx, wavBytes, isHinglish = true, cursorContext = cursorContext)
+                if (Prefs.getGroqKey(ctx).isNotBlank()) {
+                    val stt = callGroqWhisper(ctx, wavBytes, Prefs.getGroqAsrModel(ctx), isLivePreview = false, cursorContext = cursorContext, language = null)
+                    if (stt.isNotBlank() && Prefs.isAiPolishEnabled(ctx)) {
+                        callGroqPolish(ctx, stt, cursorContext, isHinglish = true)
+                    } else stt
                 } else {
                     throw e
                 }
             }
         }
-        return callGeminiIndic(ctx, wavBytes, isHinglish = true, cursorContext = cursorContext)
+        val stt = callGroqWhisper(ctx, wavBytes, Prefs.getGroqAsrModel(ctx), isLivePreview = false, cursorContext = cursorContext, language = null)
+        return if (stt.isNotBlank() && Prefs.isAiPolishEnabled(ctx)) {
+            callGroqPolish(ctx, stt, cursorContext, isHinglish = true)
+        } else stt
     }
 
     private fun transcribeOdiaBest(ctx: Context, wavBytes: ByteArray, cursorContext: String = ""): String {

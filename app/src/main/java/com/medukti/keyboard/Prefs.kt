@@ -7,7 +7,7 @@ import org.json.JSONObject
 enum class AsrEngineType(val label: String, val badge: String) {
     ODIA("ଓ — Odia Conversational (ElevenLabs Scribe v2)", "ଓ"),
     MEDICAL("🩺 — English + Medical (Groq Whisper + GPT-OSS 120B)", "🩺"),
-    HINGLISH("हin — Hinglish + Medical (Groq Fast + Gemini Backup)", "हin"),
+    HINGLISH("हin — Hinglish + Medical (Gemini 3.8 Flash)", "हin"),
 }
 
 enum class OdiaBackend(val label: String) {
@@ -26,13 +26,13 @@ object Prefs {
     private const val KEY_BACKUP_ELEVENLABS = "vault_backup_elevenlabs"
     private const val KEY_GROQ_ASR_MODEL = "groq_asr_model_v2"
     private const val KEY_GROQ_LLM_MODEL = "groq_llm_model"
-    private const val KEY_GEMINI_MODEL = "gemini_model_v2"
+    private const val KEY_GEMINI_MODEL = "gemini_model_v3"
     private const val KEY_ODIA_BACKEND = "odia_backend"
     private const val KEY_AI_POLISH = "ai_polish_enabled"
     private const val KEY_AUTO_LISTEN = "auto_listen_ime"
     private const val KEY_LIVE_STREAM = "live_streaming_preview_v2"
-    private const val KEY_DENOISER = "neural_gtcrn_denoiser_v1"
-    private const val KEY_VOICEPRINT_LOCK = "voiceprint_lock_enabled"
+    private const val KEY_DENOISER = "neural_gtcrn_denoiser_v2"
+    private const val KEY_VOICEPRINT_LOCK = "voiceprint_lock_enabled_v2"
     private const val KEY_VOICEPRINT_1 = "voiceprint_emb_1"
     private const val KEY_VOICEPRINT_2 = "voiceprint_emb_2"
     private const val KEY_VOICEPRINT_THRESHOLD = "voiceprint_threshold"
@@ -173,12 +173,12 @@ object Prefs {
 
     fun getGeminiModel(ctx: Context): String =
         ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
-            .getString(KEY_GEMINI_MODEL, "gemini-3.5-flash-lite")
-            ?.ifBlank { "gemini-3.5-flash-lite" } ?: "gemini-3.5-flash-lite"
+            .getString(KEY_GEMINI_MODEL, "gemini-3.8-flash")
+            ?.ifBlank { "gemini-3.8-flash" } ?: "gemini-3.8-flash"
 
     fun setGeminiModel(ctx: Context, value: String) {
         ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
-            .putString(KEY_GEMINI_MODEL, value.trim().ifBlank { "gemini-3.5-flash-lite" })
+            .putString(KEY_GEMINI_MODEL, value.trim().ifBlank { "gemini-3.8-flash" })
             .apply()
     }
 
@@ -210,7 +210,7 @@ object Prefs {
     }
 
     fun isDenoiserEnabled(ctx: Context): Boolean =
-        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean(KEY_DENOISER, true)
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean(KEY_DENOISER, false)
 
     fun setDenoiserEnabled(ctx: Context, enabled: Boolean) {
         ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
@@ -220,7 +220,7 @@ object Prefs {
 
 
     fun isVoiceprintLockEnabled(ctx: Context): Boolean =
-        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean(KEY_VOICEPRINT_LOCK, true)
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean(KEY_VOICEPRINT_LOCK, false)
 
     fun setVoiceprintLockEnabled(ctx: Context, enabled: Boolean) {
         ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
@@ -229,7 +229,7 @@ object Prefs {
     }
 
     fun getVoiceprintThreshold(ctx: Context): Float =
-        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getFloat(KEY_VOICEPRINT_THRESHOLD, 0.42f)
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getFloat(KEY_VOICEPRINT_THRESHOLD, 0.30f)
 
     fun getVoiceprint(ctx: Context, slot: Int): FloatArray? {
         val key = if (slot == 1) KEY_VOICEPRINT_1 else KEY_VOICEPRINT_2

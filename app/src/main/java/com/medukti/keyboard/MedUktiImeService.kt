@@ -639,10 +639,9 @@ class MedUktiImeService : InputMethodService() {
                 var consecSpeechFrames = 0
                 var activeSpeechFrames = 0
                 var silenceFrames = 0
-                var peakSpeechRms = 0f
                 var lastPreviewSamples = 0
                 var previewJob: Job? = null
-                val maxSegSamples = sampleRate * 10
+                val maxSegSamples = sampleRate * 25
                 var hpPrevX = 0f
                 var hpPrevY = 0f
                 val hpAlpha = 0.968f
@@ -662,20 +661,14 @@ class MedUktiImeService : InputMethodService() {
                         AsrEngineType.HINGLISH -> 0.007f
                         AsrEngineType.MEDICAL -> 0.0085f
                     }
-                    val hangoverFrames = if (speechBuf.size >= sampleRate * 4) 14 else 20
+                    val hangoverFrames = 38 // ~1.2s natural pause tolerance
 
                     val rms = CloudAsrClient.computeRms(floatBuf, 0, read)
                     val vadProb = if (sileroVad != null && read == frameSamples) sileroVad.predict(floatBuf) else 1.0f
-                    val rawVadHit = if (sileroVad != null) {
-                        vadProb >= 0.55f && rms >= 0.005f
+                    val isSpeechFrame = if (sileroVad != null) {
+                        vadProb >= 0.45f && rms >= 0.004f
                     } else {
                         rms >= speechRmsThreshold
-                    }
-                    // Relative Energy Endpointer: if speaker already reached strong volume, ignore softer bystander chatter
-                    val isBystanderDrop = inSpeech && peakSpeechRms >= 0.020f && rms < peakSpeechRms * 0.25f
-                    val isSpeechFrame = rawVadHit && !isBystanderDrop
-                    if (isSpeechFrame && rms > peakSpeechRms) {
-                        peakSpeechRms = rms
                     }
 
                     micAnimView?.updateAudioLevel(rms, isSpeechFrame)
@@ -737,7 +730,6 @@ class MedUktiImeService : InputMethodService() {
                         inSpeech = false
                         activeSpeechFrames = 0
                         silenceFrames = 0
-                        peakSpeechRms = 0f
                         lastPreviewSamples = 0
                         sileroVad?.reset()
                     }
