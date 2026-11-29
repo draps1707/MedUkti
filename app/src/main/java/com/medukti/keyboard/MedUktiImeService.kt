@@ -58,6 +58,9 @@ class MedUktiImeService : InputMethodService() {
     private var tvSaveFixLabel: TextView? = null
     private var vadConsumerJob: Job? = null
     private var liveLoopJob: Job? = null
+    private var pendingAutoListenJob: Job? = null
+    private var pendingModeRestartRunnable: Runnable? = null
+    private var userManuallyStopped = false
     private val activeResolvedEngine = AtomicReference(AsrEngineType.MEDICAL)
 
     private var btnModeOdia: TextView? = null
@@ -97,7 +100,7 @@ class MedUktiImeService : InputMethodService() {
 
     override fun onCreate() {
         super.onCreate()
-        registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+        ContextCompat.registerReceiver(this, screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
         serviceScope.launch(Dispatchers.IO) {
             MedicalNormalizer.init(this@MedUktiImeService)
             SileroVadDetector.createOrNull(this@MedUktiImeService)
@@ -150,13 +153,19 @@ class MedUktiImeService : InputMethodService() {
             Prefs.setEngine(this, mode)
             activeResolvedEngine.set(mode)
             refreshModeUi()
+            userManuallyStopped = false
+            pendingModeRestartRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingModeRestartRunnable = null
             if (wasListening && prevMode != mode) {
-                stopContinuousDictation()
-                mainHandler.postDelayed({
-                    if (isInputViewShown && !isListening.get()) {
+                stopContinuousDictation(userInitiated = false)
+                val r = Runnable {
+                    pendingModeRestartRunnable = null
+                    if (isInputViewShown && !isListening.get() && !userManuallyStopped) {
                         startContinuousDictation()
                     }
-                }, 220L)
+                }
+                pendingModeRestartRunnable = r
+                mainHandler.postDelayed(r, 220L)
             } else if (!wasListening) {
                 startContinuousDictation()
             }
@@ -183,7 +192,12 @@ class MedUktiImeService : InputMethodService() {
                 setMicUiState(MicUiState.IDLE)
                 return@setOnClickListener
             }
-            if (!isListening.get()) startContinuousDictation() else stopContinuousDictation()
+            if (!isListening.get()) {
+                userManuallyStopped = false
+                startContinuousDictation()
+            } else {
+                stopContinuousDictation(userInitiated = true)
+            }
         }
 
         view.findViewById<View>(R.id.keyPaste).setOnClickListener {
@@ -218,6 +232,11 @@ class MedUktiImeService : InputMethodService() {
             }
         }
 
+        view.findViewById<View>(R.id.keyEnter).setOnClickListener {
+            buzz(14L)
+            performEnterOrAction()
+        }
+
         refreshModeUi()
         return view
     }
@@ -225,18 +244,22 @@ class MedUktiImeService : InputMethodService() {
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         lastCommittedLen = 0
+        if (!restarting) {
+            userManuallyStopped = false
+        }
         refreshModeUi()
         activeResolvedEngine.set(Prefs.getEngine(this))
         if (vadConsumerJob?.isActive != true) {
             isProcessing = false
             setMicUiState(MicUiState.IDLE)
         }
-        if (Prefs.isAutoListen(this) && !isListening.get()) {
+        if (!restarting && !userManuallyStopped && Prefs.isAutoListen(this) && !isListening.get()) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                pendingAutoListenJob?.cancel()
                 if (isProcessing && vadConsumerJob?.isActive == true) {
-                    serviceScope.launch {
+                    pendingAutoListenJob = serviceScope.launch {
                         vadConsumerJob?.join()
-                        if (!isListening.get() && isInputViewShown) {
+                        if (!isListening.get() && !userManuallyStopped && isInputViewShown) {
                             startContinuousDictation()
                         }
                     }
@@ -249,9 +272,12 @@ class MedUktiImeService : InputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        pendingAutoListenJob?.cancel()
+        pendingModeRestartRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingModeRestartRunnable = null
         micAnimView?.setMode(MicAnimView.Mode.IDLE)
         if (isListening.get()) {
-            stopContinuousDictation()
+            stopContinuousDictation(userInitiated = false)
         }
     }
 
@@ -374,6 +400,20 @@ class MedUktiImeService : InputMethodService() {
         }
     }
 
+    private fun performEnterOrAction() {
+        val ic = currentInputConnection ?: return
+        ic.finishComposingText()
+        val info = currentInputEditorInfo
+        val action = (info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
+        val multiLine = info != null && (info.inputType and android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+        if (!multiLine && action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
+            ic.performEditorAction(action)
+        } else {
+            ic.commitText("\n", 1)
+        }
+        lastCommittedLen = 0
+    }
+
     private fun commitTranscript(text: String) {
         val isPureNewline = text == "\n" || text == "\n\n"
         val rawClean = if (isPureNewline) text else text.trim()
@@ -489,7 +529,9 @@ class MedUktiImeService : InputMethodService() {
             }
         }
 
+        val previousLoop = liveLoopJob
         liveLoopJob = serviceScope.launch(Dispatchers.IO) {
+            previousLoop?.join()
             val sampleRate = 16000
             val frameSamples = 512 // 32 ms
             val minBuf = AudioRecord.getMinBufferSize(
@@ -658,7 +700,13 @@ class MedUktiImeService : InputMethodService() {
         }
     }
 
-    private fun stopContinuousDictation() {
+    private fun stopContinuousDictation(userInitiated: Boolean = true) {
+        if (userInitiated) {
+            userManuallyStopped = true
+        }
+        pendingAutoListenJob?.cancel()
+        pendingModeRestartRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingModeRestartRunnable = null
         isListening.set(false)
         setMicUiState(MicUiState.POLISHING)
         mainHandler.removeCallbacks(processingWatchdog)

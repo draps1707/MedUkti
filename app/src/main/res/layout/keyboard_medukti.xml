@@ -4,7 +4,7 @@
     android:layout_height="wrap_content"
     android:background="#0B0E14"
     android:orientation="vertical"
-    android:paddingHorizontal="8dp"
+    android:paddingHorizontal="6dp"
     android:paddingTop="8dp"
     android:paddingBottom="8dp">
 
@@ -61,44 +61,44 @@
 
         <TextView
             android:id="@+id/btnModeOdia"
-            android:layout_width="40dp"
+            android:layout_width="38dp"
             android:layout_height="42dp"
             android:background="@drawable/bg_key_dark"
             android:gravity="center"
             android:text="ଓ"
             android:textColor="#9AA5B4"
-            android:textSize="17sp"
+            android:textSize="16sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/btnModeMedical"
-            android:layout_width="40dp"
+            android:layout_width="38dp"
             android:layout_height="42dp"
-            android:layout_marginStart="5dp"
+            android:layout_marginStart="4dp"
             android:background="@drawable/bg_key_accent"
             android:gravity="center"
             android:text="🩺"
             android:textColor="#FFFFFF"
-            android:textSize="17sp"
+            android:textSize="16sp"
             android:textStyle="bold" />
 
         <TextView
             android:id="@+id/btnModeHinglish"
-            android:layout_width="42dp"
+            android:layout_width="40dp"
             android:layout_height="42dp"
-            android:layout_marginStart="5dp"
+            android:layout_marginStart="4dp"
             android:background="@drawable/bg_key_dark"
             android:gravity="center"
             android:text="हin"
             android:textColor="#9AA5B4"
-            android:textSize="13sp"
+            android:textSize="12sp"
             android:textStyle="bold" />
 
         <LinearLayout
             android:id="@+id/micRingContainer"
             android:layout_width="0dp"
             android:layout_height="42dp"
-            android:layout_marginHorizontal="6dp"
+            android:layout_marginHorizontal="5dp"
             android:layout_weight="1"
             android:background="@drawable/bg_mic_pill_idle"
             android:gravity="center"
@@ -121,23 +121,35 @@
 
         <TextView
             android:id="@+id/keyPaste"
-            android:layout_width="44dp"
+            android:layout_width="40dp"
             android:layout_height="42dp"
             android:background="@drawable/bg_key_action"
             android:gravity="center"
             android:text="📋"
             android:textColor="#E2E8F0"
-            android:textSize="16sp" />
+            android:textSize="15sp" />
 
         <TextView
             android:id="@+id/keyBackspace"
-            android:layout_width="46dp"
+            android:layout_width="42dp"
             android:layout_height="42dp"
-            android:layout_marginStart="5dp"
+            android:layout_marginStart="4dp"
             android:background="@drawable/bg_key_action"
             android:gravity="center"
             android:text="⌫"
             android:textColor="#E2E8F0"
-            android:textSize="18sp" />
+            android:textSize="17sp" />
+
+        <TextView
+            android:id="@+id/keyEnter"
+            android:layout_width="44dp"
+            android:layout_height="42dp"
+            android:layout_marginStart="4dp"
+            android:background="@drawable/bg_key_accent"
+            android:gravity="center"
+            android:text="↵"
+            android:textColor="#FFFFFF"
+            android:textSize="19sp"
+            android:textStyle="bold" />
     </LinearLayout>
 </LinearLayout>
