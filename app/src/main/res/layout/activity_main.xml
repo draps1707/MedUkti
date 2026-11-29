@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/rootScroll"
-    android:fitsSystemWindows="true"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#0F1115"
+    android:background="#0B0E14"
     android:fillViewport="true">
 
     <LinearLayout
@@ -13,7 +12,7 @@
         android:orientation="vertical"
         android:padding="16dp">
 
-        <!-- Card 1: Header & Keyboard Setup -->
+        <!-- Header & Keyboard Setup -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -36,29 +35,29 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="Medଉକ୍ତି Online"
+                        android:text="Medଉକ୍ତି"
                         android:textColor="#FFFFFF"
-                        android:textSize="24sp"
+                        android:textSize="22sp"
                         android:textStyle="bold" />
 
                     <TextView
+                        android:id="@+id/tvVersionSubtitle"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="2dp"
-                        android:text="v8.4 • Medical, Hinglish &amp; Odia"
-                        android:textColor="#9AA0A6"
+                        android:text="v9.0.0 • Medical, Hinglish &amp; Odia"
+                        android:textColor="#9AA5B4"
                         android:textSize="12sp" />
                 </LinearLayout>
 
                 <TextView
                     android:id="@+id/tvSetupBadge"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:background="@drawable/bg_badge_ready"
-                    android:paddingHorizontal="10dp"
-                    android:paddingVertical="5dp"
-                    android:text="Ready"
-                    android:textColor="#6DD58C"
+                    android:layout_height="28dp"
+                    android:background="@drawable/bg_btn_compact"
+                    android:gravity="center"
+                    android:paddingHorizontal="12dp"
+                    android:text="Setup"
+                    android:textColor="#FFFFFF"
                     android:textSize="11sp"
                     android:textStyle="bold" />
             </LinearLayout>
@@ -72,21 +71,20 @@
                 <TextView
                     android:id="@+id/btnEnableKb"
                     android:layout_width="0dp"
-                    android:layout_height="38dp"
-                    android:layout_marginEnd="6dp"
+                    android:layout_height="40dp"
                     android:layout_weight="1"
                     android:background="@drawable/bg_key_action"
                     android:gravity="center"
                     android:text="Enable Keyboard"
-                    android:textColor="#E8EAED"
+                    android:textColor="#E2E8F0"
                     android:textSize="13sp"
                     android:textStyle="bold" />
 
                 <TextView
                     android:id="@+id/btnPickKb"
                     android:layout_width="0dp"
-                    android:layout_height="38dp"
-                    android:layout_marginStart="6dp"
+                    android:layout_height="40dp"
+                    android:layout_marginStart="8dp"
                     android:layout_weight="1"
                     android:background="@drawable/bg_btn_compact"
                     android:gravity="center"
@@ -101,12 +99,12 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
-                android:text="Groq —  •  Gemini —  •  11Labs —"
+                android:text="Groq —  •  11Labs —"
                 android:textColor="#9AA5B4"
-                android:textSize="11sp" />
+                android:textSize="12sp" />
         </LinearLayout>
 
-        <!-- Card 2: Built-in Test Typing Sandbox -->
+        <!-- Test Voice Typing -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -126,19 +124,19 @@
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:text="TEST VOICE TYPING"
-                    android:textColor="#8AB4F8"
+                    android:textColor="#2DD4BF"
                     android:textSize="11sp"
                     android:textStyle="bold" />
 
                 <TextView
                     android:id="@+id/btnClearSandbox"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:background="@drawable/bg_btn_compact"
+                    android:layout_height="26dp"
+                    android:background="@drawable/bg_key_action"
+                    android:gravity="center"
                     android:paddingHorizontal="10dp"
-                    android:paddingVertical="4dp"
                     android:text="Clear"
-                    android:textColor="#9AA5B4"
+                    android:textColor="#E2E8F0"
                     android:textSize="11sp"
                     android:textStyle="bold" />
             </LinearLayout>
@@ -146,7 +144,7 @@
             <EditText
                 android:id="@+id/etTestSandbox"
                 android:layout_width="match_parent"
-                android:layout_height="84dp"
+                android:layout_height="88dp"
                 android:layout_marginTop="8dp"
                 android:background="@drawable/bg_input_dark"
                 android:gravity="top|start"
@@ -158,8 +156,7 @@
                 android:textSize="13sp" />
         </LinearLayout>
 
-        
-        <!-- Card 2B: 2-Voice Speaker Voiceprint Lock -->
+        <!-- API Keys (2 Keys Only: Groq + ElevenLabs) -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -171,191 +168,69 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="SPEAKER VOICEPRINT LOCK (ME + WIFE)"
+                android:text="API KEYS (FREE TIER)"
                 android:textColor="#2DD4BF"
                 android:textSize="11sp"
                 android:textStyle="bold" />
 
-            <Switch
-                android:id="@+id/switchVoiceprintLock"
+            <!-- Groq Key -->
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:text="Ignore bystanders (enrolled voices only)"
-                android:textColor="#E8EAED"
+                android:layout_marginTop="10dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Groq Key (🩺 Medical + हin Hinglish)"
+                    android:textColor="#E8EAED"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnGetGroqKey"
+                    android:layout_width="wrap_content"
+                    android:layout_height="28dp"
+                    android:background="@drawable/bg_key_action"
+                    android:gravity="center"
+                    android:paddingHorizontal="10dp"
+                    android:text="Get Key ↗"
+                    android:textColor="#8AB4F8"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnPasteGroqKey"
+                    android:layout_width="wrap_content"
+                    android:layout_height="28dp"
+                    android:layout_marginStart="6dp"
+                    android:background="@drawable/bg_key_action"
+                    android:gravity="center"
+                    android:paddingHorizontal="10dp"
+                    android:text="Paste"
+                    android:textColor="#E8EAED"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <EditText
+                android:id="@+id/etGroqKey"
+                android:layout_width="match_parent"
+                android:layout_height="42dp"
+                android:layout_marginTop="6dp"
+                android:background="@drawable/bg_input_dark"
+                android:hint="gsk_... (console.groq.com)"
+                android:inputType="textPassword|textNoSuggestions"
+                android:paddingHorizontal="12dp"
+                android:singleLine="true"
+                android:textColor="#FFFFFF"
+                android:textColorHint="#6E7681"
                 android:textSize="13sp" />
 
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:orientation="vertical">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="Voice 1 (Dr. Aditya)"
-                        android:textColor="#E8EAED"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/tvVoice1Status"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="Not enrolled"
-                        android:textColor="#9AA0A6"
-                        android:textSize="11sp" />
-                </LinearLayout>
-
-                <TextView
-                    android:id="@+id/btnEnrollVoice1"
-                    android:layout_width="wrap_content"
-                    android:layout_height="32dp"
-                    android:background="@drawable/bg_btn_compact"
-                    android:gravity="center"
-                    android:paddingHorizontal="12dp"
-                    android:text="Record 5s"
-                    android:textColor="#2DD4BF"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/btnClearVoice1"
-                    android:layout_width="wrap_content"
-                    android:layout_height="32dp"
-                    android:layout_marginStart="6dp"
-                    android:background="@drawable/bg_key_action"
-                    android:gravity="center"
-                    android:paddingHorizontal="10dp"
-                    android:text="Clear"
-                    android:textColor="#9AA0A6"
-                    android:textSize="11sp" />
-            </LinearLayout>
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <LinearLayout
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:orientation="vertical">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="Voice 2 (Wife)"
-                        android:textColor="#E8EAED"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/tvVoice2Status"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="Not enrolled"
-                        android:textColor="#9AA0A6"
-                        android:textSize="11sp" />
-                </LinearLayout>
-
-                <TextView
-                    android:id="@+id/btnEnrollVoice2"
-                    android:layout_width="wrap_content"
-                    android:layout_height="32dp"
-                    android:background="@drawable/bg_btn_compact"
-                    android:gravity="center"
-                    android:paddingHorizontal="12dp"
-                    android:text="Record 5s"
-                    android:textColor="#2DD4BF"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:id="@+id/btnClearVoice2"
-                    android:layout_width="wrap_content"
-                    android:layout_height="32dp"
-                    android:layout_marginStart="6dp"
-                    android:background="@drawable/bg_key_action"
-                    android:gravity="center"
-                    android:paddingHorizontal="10dp"
-                    android:text="Clear"
-                    android:textColor="#9AA0A6"
-                    android:textSize="11sp" />
-            </LinearLayout>
-        </LinearLayout>
-
-        <!-- Card 3: Built-in Dictionary Check & Personal Dictionary -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:background="@drawable/bg_card_dark"
-            android:orientation="vertical"
-            android:padding="16dp">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="MEDICAL DICTIONARY &amp; PERSONAL FIXES"
-                android:textColor="#8AB4F8"
-                android:textSize="11sp"
-                android:textStyle="bold" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <EditText
-                    android:id="@+id/etDictSearch"
-                    android:layout_width="0dp"
-                    android:layout_height="40dp"
-                    android:layout_weight="1"
-                    android:background="@drawable/bg_input_dark"
-                    android:hint="Check built-in drug/term (e.g. Teicoplanin)"
-                    android:paddingHorizontal="10dp"
-                    android:singleLine="true"
-                    android:textColor="#FFFFFF"
-                    android:textColorHint="#6E7681"
-                    android:textSize="12sp" />
-
-                <TextView
-                    android:id="@+id/btnDictSearch"
-                    android:layout_width="wrap_content"
-                    android:layout_height="40dp"
-                    android:layout_marginStart="8dp"
-                    android:background="@drawable/bg_key_action"
-                    android:gravity="center"
-                    android:paddingHorizontal="12dp"
-                    android:text="Check"
-                    android:textColor="#E8EAED"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
-
-            <TextView
-                android:id="@+id/tvDictSearchResult"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:text="Built-in: generic drugs + clinical terminology active"
-                android:textColor="#9AA0A6"
-                android:textSize="11sp" />
-
+            <!-- ElevenLabs Key -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -367,53 +242,124 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="Personal Fixes (wrong = right)"
+                    android:text="ElevenLabs Key (ଓ Odia)"
                     android:textColor="#E8EAED"
                     android:textSize="13sp"
                     android:textStyle="bold" />
 
                 <TextView
-                    android:id="@+id/btnBackupFixes"
+                    android:id="@+id/btnGetElevenLabsKey"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:background="@drawable/bg_btn_compact"
+                    android:layout_height="28dp"
+                    android:background="@drawable/bg_key_action"
+                    android:gravity="center"
                     android:paddingHorizontal="10dp"
-                    android:paddingVertical="5dp"
-                    android:text="Copy Backup"
-                    android:textColor="#2DD4BF"
+                    android:text="Get Key ↗"
+                    android:textColor="#8AB4F8"
                     android:textSize="11sp"
                     android:textStyle="bold" />
 
                 <TextView
-                    android:id="@+id/btnRestoreFixes"
+                    android:id="@+id/btnPasteElevenLabsKey"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
+                    android:layout_height="28dp"
                     android:layout_marginStart="6dp"
-                    android:background="@drawable/bg_btn_compact"
+                    android:background="@drawable/bg_key_action"
+                    android:gravity="center"
                     android:paddingHorizontal="10dp"
-                    android:paddingVertical="5dp"
-                    android:text="Paste Restore"
-                    android:textColor="#E2E8F0"
+                    android:text="Paste"
+                    android:textColor="#E8EAED"
                     android:textSize="11sp"
                     android:textStyle="bold" />
             </LinearLayout>
 
             <EditText
-                android:id="@+id/etPersonalDict"
+                android:id="@+id/etElevenLabsKey"
                 android:layout_width="match_parent"
-                android:layout_height="96dp"
+                android:layout_height="42dp"
                 android:layout_marginTop="6dp"
                 android:background="@drawable/bg_input_dark"
-                android:gravity="top|start"
-                android:hint="epixabin = Apixaban"
-                android:inputType="textMultiLine"
-                android:padding="10dp"
+                android:hint="sk_... (elevenlabs.io)"
+                android:inputType="textPassword|textNoSuggestions"
+                android:paddingHorizontal="12dp"
+                android:singleLine="true"
                 android:textColor="#FFFFFF"
                 android:textColorHint="#6E7681"
                 android:textSize="13sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/btnTestKeys"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:background="@drawable/bg_key_action"
+                    android:gravity="center"
+                    android:paddingHorizontal="14dp"
+                    android:text="Test Keys ✓"
+                    android:textColor="#6DD58C"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvKeyTestResult"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="10dp"
+                    android:layout_weight="1"
+                    android:text="Tap Test Keys to verify"
+                    android:textColor="#9AA0A6"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/btnBackupAll"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_key_action"
+                    android:gravity="center"
+                    android:text="Backup All"
+                    android:textColor="#2DD4BF"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/btnRestoreAll"
+                    android:layout_width="0dp"
+                    android:layout_height="34dp"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_key_action"
+                    android:gravity="center"
+                    android:text="Restore All"
+                    android:textColor="#E2E8F0"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <Switch
+                android:id="@+id/switchAutoListen"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:text="Auto-listen when keyboard opens"
+                android:textColor="#E8EAED"
+                android:textSize="13sp" />
         </LinearLayout>
 
-        <!-- Collapsible Advanced Options -->
+        <!-- Personal Fixes -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -423,414 +369,26 @@
             android:padding="16dp">
 
             <TextView
-                android:id="@+id/btnToggleAdvanced"
-                android:layout_width="match_parent"
+                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="ADVANCED OPTIONS (KEYS, MODELS &amp; VOICE) ▾"
+                android:text="PERSONAL FIXES (wrong = right)"
                 android:textColor="#8AB4F8"
-                android:textSize="12sp"
+                android:textSize="11sp"
                 android:textStyle="bold" />
 
-            <LinearLayout
-                android:id="@+id/advancedContainer"
+            <EditText
+                android:id="@+id/etPersonalDict"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:visibility="gone">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:text="API KEYS VAULT (PROTECTED)"
-                    android:textColor="#2DD4BF"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-
-                    <TextView
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="Groq Key (🩺 Medical)"
-                        android:textColor="#E8EAED"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/btnGetGroqKey"
-                        android:layout_width="wrap_content"
-                        android:layout_height="28dp"
-                        android:background="@drawable/bg_key_action"
-                        android:gravity="center"
-                        android:paddingHorizontal="10dp"
-                        android:text="Get Key ↗"
-                        android:textColor="#8AB4F8"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/btnPasteGroqKey"
-                        android:layout_width="wrap_content"
-                        android:layout_height="28dp"
-                        android:layout_marginStart="6dp"
-                        android:background="@drawable/bg_key_action"
-                        android:gravity="center"
-                        android:paddingHorizontal="10dp"
-                        android:text="Paste"
-                        android:textColor="#E8EAED"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
-                <EditText
-                    android:id="@+id/etGroqKey"
-                    android:layout_width="match_parent"
-                    android:layout_height="42dp"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_input_dark"
-                    android:hint="gsk_... (console.groq.com)"
-                    android:inputType="textPassword"
-                    android:paddingHorizontal="12dp"
-                    android:singleLine="true"
-                    android:textColor="#FFFFFF"
-                    android:textColorHint="#6E7681"
-                    android:textSize="13sp" />
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-
-                    <TextView
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="Gemini Key (हin Hinglish / ଓ Backup)"
-                        android:textColor="#E8EAED"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/btnGetGeminiKey"
-                        android:layout_width="wrap_content"
-                        android:layout_height="28dp"
-                        android:background="@drawable/bg_key_action"
-                        android:gravity="center"
-                        android:paddingHorizontal="10dp"
-                        android:text="Get Key ↗"
-                        android:textColor="#8AB4F8"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/btnPasteGeminiKey"
-                        android:layout_width="wrap_content"
-                        android:layout_height="28dp"
-                        android:layout_marginStart="6dp"
-                        android:background="@drawable/bg_key_action"
-                        android:gravity="center"
-                        android:paddingHorizontal="10dp"
-                        android:text="Paste"
-                        android:textColor="#E8EAED"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
-                <EditText
-                    android:id="@+id/etGeminiKey"
-                    android:layout_width="match_parent"
-                    android:layout_height="42dp"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_input_dark"
-                    android:hint="AIza... (aistudio.google.com)"
-                    android:inputType="textPassword"
-                    android:paddingHorizontal="12dp"
-                    android:singleLine="true"
-                    android:textColor="#FFFFFF"
-                    android:textColorHint="#6E7681"
-                    android:textSize="13sp" />
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-
-                    <TextView
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="ElevenLabs Key (ଓ Odia)"
-                        android:textColor="#E8EAED"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/btnPasteElevenLabsKey"
-                        android:layout_width="wrap_content"
-                        android:layout_height="28dp"
-                        android:background="@drawable/bg_key_action"
-                        android:gravity="center"
-                        android:paddingHorizontal="10dp"
-                        android:text="Paste"
-                        android:textColor="#E8EAED"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
-                <EditText
-                    android:id="@+id/etElevenLabsKey"
-                    android:layout_width="match_parent"
-                    android:layout_height="42dp"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_input_dark"
-                    android:hint="sk_..."
-                    android:inputType="textPassword|textNoSuggestions"
-                    android:paddingHorizontal="12dp"
-                    android:singleLine="true"
-                    android:textColor="#FFFFFF"
-                    android:textColorHint="#6E7681"
-                    android:textSize="13sp" />
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-
-                    <TextView
-                        android:id="@+id/btnTestKeys"
-                        android:layout_width="wrap_content"
-                        android:layout_height="34dp"
-                        android:background="@drawable/bg_key_action"
-                        android:gravity="center"
-                        android:paddingHorizontal="14dp"
-                        android:text="Test Keys ✓"
-                        android:textColor="#6DD58C"
-                        android:textSize="12sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/tvKeyTestResult"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="10dp"
-                        android:layout_weight="1"
-                        android:text="Tap Test Keys to verify"
-                        android:textColor="#9AA0A6"
-                        android:textSize="11sp" />
-                </LinearLayout>
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:orientation="horizontal">
-
-                    <TextView
-                        android:id="@+id/btnRestoreVault"
-                        android:layout_width="0dp"
-                        android:layout_height="34dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/bg_btn_compact"
-                        android:gravity="center"
-                        android:text="Restore Vault"
-                        android:textColor="#2DD4BF"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/btnBackupAll"
-                        android:layout_width="0dp"
-                        android:layout_height="34dp"
-                        android:layout_marginStart="6dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/bg_btn_compact"
-                        android:gravity="center"
-                        android:text="Backup All"
-                        android:textColor="#E2E8F0"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/btnRestoreAll"
-                        android:layout_width="0dp"
-                        android:layout_height="34dp"
-                        android:layout_marginStart="6dp"
-                        android:layout_weight="1"
-                        android:background="@drawable/bg_btn_compact"
-                        android:gravity="center"
-                        android:text="Restore All"
-                        android:textColor="#E2E8F0"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:text="Default Mode"
-                    android:textColor="#E8EAED"
-                    android:textSize="13sp"
-                    android:textStyle="bold" />
-
-                <Spinner
-                    android:id="@+id/spinnerEngine"
-                    android:layout_width="match_parent"
-                    android:layout_height="44dp"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_input_dark"
-                    android:paddingHorizontal="10dp" />
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:text="Medical / Hinglish Voice Model (Groq)"
-                    android:textColor="#E8EAED"
-                    android:textSize="13sp"
-                    android:textStyle="bold" />
-
-                <Spinner
-                    android:id="@+id/spinnerGroqAsr"
-                    android:layout_width="match_parent"
-                    android:layout_height="44dp"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_input_dark"
-                    android:paddingHorizontal="10dp" />
-
-                <EditText
-                    android:id="@+id/etGroqAsrModel"
-                    android:layout_width="match_parent"
-                    android:layout_height="40dp"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_input_dark"
-                    android:hint="Custom Groq STT model ID"
-                    android:paddingHorizontal="12dp"
-                    android:singleLine="true"
-                    android:textColor="#E8EAED"
-                    android:textColorHint="#6E7681"
-                    android:textSize="12sp"
-                    android:visibility="gone" />
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:text="AI Context Polish Model (Groq)"
-                    android:textColor="#E8EAED"
-                    android:textSize="13sp"
-                    android:textStyle="bold" />
-
-                <Spinner
-                    android:id="@+id/spinnerGroqLlm"
-                    android:layout_width="match_parent"
-                    android:layout_height="44dp"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_input_dark"
-                    android:paddingHorizontal="10dp" />
-
-                <EditText
-                    android:id="@+id/etGroqLlmModel"
-                    android:layout_width="match_parent"
-                    android:layout_height="40dp"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_input_dark"
-                    android:hint="Custom Groq LLM model ID"
-                    android:paddingHorizontal="12dp"
-                    android:singleLine="true"
-                    android:textColor="#E8EAED"
-                    android:textColorHint="#6E7681"
-                    android:textSize="12sp"
-                    android:visibility="gone" />
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:text="Hinglish / Odia Backup Model (Gemini)"
-                    android:textColor="#E8EAED"
-                    android:textSize="13sp"
-                    android:textStyle="bold" />
-
-                <Spinner
-                    android:id="@+id/spinnerGeminiModel"
-                    android:layout_width="match_parent"
-                    android:layout_height="44dp"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_input_dark"
-                    android:paddingHorizontal="10dp" />
-
-                <EditText
-                    android:id="@+id/etGeminiModel"
-                    android:layout_width="match_parent"
-                    android:layout_height="40dp"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_input_dark"
-                    android:hint="Custom Gemini model ID"
-                    android:paddingHorizontal="12dp"
-                    android:singleLine="true"
-                    android:textColor="#E8EAED"
-                    android:textColorHint="#6E7681"
-                    android:textSize="12sp"
-                    android:visibility="gone" />
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="14dp"
-                    android:text="Odia (OD) Engine"
-                    android:textColor="#E8EAED"
-                    android:textSize="13sp"
-                    android:textStyle="bold" />
-
-                <Spinner
-                    android:id="@+id/spinnerOdiaBackend"
-                    android:layout_width="match_parent"
-                    android:layout_height="44dp"
-                    android:layout_marginTop="6dp"
-                    android:background="@drawable/bg_input_dark"
-                    android:paddingHorizontal="10dp" />
-
-                <Switch
-                    android:id="@+id/switchAutoListen"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:text="Auto-listen when keyboard opens"
-                    android:textColor="#E8EAED"
-                    android:textSize="14sp" />
-
-                <Switch
-                    android:id="@+id/switchLiveStream"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:text="Live typing preview while speaking"
-                    android:textColor="#E8EAED"
-                    android:textSize="14sp" />
-
-                <Switch
-                    android:id="@+id/switchDenoiser"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:text="Neural TV &amp; ward noise filter (GTCRN)"
-                    android:textColor="#E8EAED"
-                    android:textSize="14sp" />
-            </LinearLayout>
+                android:layout_height="84dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_input_dark"
+                android:gravity="top|start"
+                android:hint="epixabin = Apixaban"
+                android:inputType="textMultiLine"
+                android:padding="10dp"
+                android:textColor="#FFFFFF"
+                android:textColorHint="#6E7681"
+                android:textSize="13sp" />
         </LinearLayout>
 
         <TextView
