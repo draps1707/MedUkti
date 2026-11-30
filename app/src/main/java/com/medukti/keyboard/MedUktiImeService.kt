@@ -40,6 +40,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class MedUktiImeService : InputMethodService() {
@@ -61,6 +62,9 @@ class MedUktiImeService : InputMethodService() {
     private var pendingAutoListenJob: Job? = null
     private var pendingModeRestartRunnable: Runnable? = null
     private var userManuallyStopped = false
+    private val pendingModeSwitchFrom = AtomicReference<AsrEngineType?>(null)
+    private val pendingSegments = AtomicInteger(0)
+    private val pendingUndeliveredText = AtomicReference<String?>(null)
     private val activeResolvedEngine = AtomicReference(AsrEngineType.MEDICAL)
 
     private var btnModeOdia: TextView? = null
@@ -157,15 +161,8 @@ class MedUktiImeService : InputMethodService() {
             pendingModeRestartRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingModeRestartRunnable = null
             if (wasListening && prevMode != mode) {
-                stopContinuousDictation(userInitiated = false)
-                val r = Runnable {
-                    pendingModeRestartRunnable = null
-                    if (isInputViewShown && !isListening.get() && !userManuallyStopped) {
-                        startContinuousDictation()
-                    }
-                }
-                pendingModeRestartRunnable = r
-                mainHandler.postDelayed(r, 220L)
+                // Seamless zero-gap switch: flush buffered audio on prevMode inside the live loop without stopping AudioRecord
+                pendingModeSwitchFrom.set(prevMode)
             } else if (!wasListening) {
                 startContinuousDictation()
             }
@@ -244,6 +241,9 @@ class MedUktiImeService : InputMethodService() {
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         lastCommittedLen = 0
+        pendingUndeliveredText.getAndSet(null)?.let { rescued ->
+            if (rescued.isNotBlank()) commitTranscript(rescued)
+        }
         if (!restarting) {
             userManuallyStopped = false
         }
@@ -426,7 +426,13 @@ class MedUktiImeService : InputMethodService() {
         if (rawClean.isEmpty()) return
 
         mainHandler.post {
-            val ic = currentInputConnection ?: return@post
+            val ic = currentInputConnection
+            if (ic == null) {
+                val prev = pendingUndeliveredText.get()
+                pendingUndeliveredText.set(if (prev.isNullOrBlank()) rawClean else "$prev $rawClean")
+                serviceScope.launch(Dispatchers.IO) { Prefs.appendHistory(this@MedUktiImeService, rawClean) }
+                return@post
+            }
             ic.finishComposingText()
 
             val lowerCmd = rawClean.lowercase().trimEnd('.', ',', '!', '?')
@@ -514,6 +520,7 @@ class MedUktiImeService : InputMethodService() {
 
         val segmentChannel = Channel<Pair<FloatArray, AsrEngineType>>(Channel.UNLIMITED)
 
+        pendingSegments.set(0)
         vadConsumerJob = serviceScope.launch(Dispatchers.IO) {
             for ((seg, segEngine) in segmentChannel) {
                 mainHandler.post { setMicUiState(MicUiState.POLISHING) }
@@ -530,8 +537,9 @@ class MedUktiImeService : InputMethodService() {
                         }
                     }
                 } finally {
+                    val rem = pendingSegments.decrementAndGet().coerceAtLeast(0)
                     mainHandler.post {
-                        if (isListening.get()) {
+                        if (rem == 0 && isListening.get()) {
                             setMicUiState(MicUiState.LISTENING)
                         }
                     }
@@ -615,7 +623,22 @@ class MedUktiImeService : InputMethodService() {
                 val maxSegSamples = sampleRate * 25 // 25s uninterrupted speaking
                 val hangoverFrames = 38 // ~1.2s natural pause tolerance
 
+                pendingModeSwitchFrom.set(null)
                 while (isListening.get()) {
+                    val switchedFrom = pendingModeSwitchFrom.getAndSet(null)
+                    if (switchedFrom != null) {
+                        if (inSpeech && speechBuf.size >= 8000 && activeSpeechFrames >= 8) {
+                            pendingSegments.incrementAndGet()
+                            segmentChannel.trySend(speechBuf.toFloatArray() to switchedFrom)
+                        }
+                        speechBuf.clear()
+                        preRoll.clear()
+                        inSpeech = false
+                        consecSpeechFrames = 0
+                        activeSpeechFrames = 0
+                        silenceFrames = 0
+                        sileroVad?.reset()
+                    }
                     val read = recorder.read(shortBuf, 0, frameSamples)
                     if (read <= 0) {
                         delay(10)
@@ -666,6 +689,7 @@ class MedUktiImeService : InputMethodService() {
                     val segDone = inSpeech && (silenceFrames >= hangoverFrames || speechBuf.size >= maxSegSamples)
                     if (segDone) {
                         if (speechBuf.size >= 8000 && activeSpeechFrames >= 8) {
+                            pendingSegments.incrementAndGet()
                             segmentChannel.trySend(speechBuf.toFloatArray() to curEngine)
                         }
                         speechBuf.clear()
@@ -677,7 +701,9 @@ class MedUktiImeService : InputMethodService() {
                 }
 
                 if (inSpeech && speechBuf.size >= 8000 && activeSpeechFrames >= 8) {
-                    segmentChannel.trySend(speechBuf.toFloatArray() to activeResolvedEngine.get())
+                    val flushEngine = pendingModeSwitchFrom.getAndSet(null) ?: activeResolvedEngine.get()
+                    pendingSegments.incrementAndGet()
+                    segmentChannel.trySend(speechBuf.toFloatArray() to flushEngine)
                 }
             } catch (e: Exception) {
                 mainHandler.post {

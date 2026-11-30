@@ -292,15 +292,20 @@ object CloudAsrClient {
                 if (segText.isEmpty() || noSpeech > 0.65 || avgLogProb < -1.25) continue
                 val normCur = segText.lowercase().replace(Regex("[^a-z0-9\u0900-\u097F\\s]"), "").trim()
                 if (normCur.isEmpty()) continue
-                val prev = kept.lastOrNull()
-                if (prev != null) {
-                    val normPrev = prev.lowercase().replace(Regex("[^a-z0-9\u0900-\u097F\\s]"), "").trim()
-                    if (normCur == normPrev || (normCur.length >= 16 && normPrev.contains(normCur))) continue
-                    if (normPrev.length >= 16 && normCur.contains(normPrev)) {
-                        kept[kept.lastIndex] = segText
-                        continue
+                var isDup = false
+                for (kIdx in kept.indices) {
+                    val normPrev = kept[kIdx].lowercase().replace(Regex("[^a-z0-9\u0900-\u097F\\s]"), "").trim()
+                    if (normCur == normPrev || (normCur.length >= 16 && normPrev.contains(normCur))) {
+                        isDup = true
+                        break
+                    }
+                    if (kIdx == kept.lastIndex && normPrev.length >= 16 && normCur.contains(normPrev)) {
+                        kept[kIdx] = segText
+                        isDup = true
+                        break
                     }
                 }
+                if (isDup) continue
                 kept.add(segText)
             }
             return kept.joinToString(" ").trim()
@@ -621,9 +626,10 @@ object CloudAsrClient {
             .replace(Regex("[ \\t]{2,}"), " ")
             .let { if (it.all { ch -> ch == '\n' }) it else it.trim() }
         if (Prefs.isIndicScriptEngine(engine) && out.isNotEmpty() && out.last() !in listOf('।', '.', '?', '!')) {
-            val tailWords = out.split(Regex("\\s+")).takeLast(3).joinToString(" ")
-            val odiaQ = listOf("କ'ଣ", "କଣ", "କି", "କାହିଁକି", "କେମିତି", "କେବେ", "କେଉଁ", "କଉଠି", "କିପରି")
-            if (odiaQ.any { q -> tailWords.contains(q) }) {
+            val tailTokens = out.split(Regex("\\s+")).takeLast(3)
+                .map { it.trim(',', ';', ':', '"', '\'') }
+            val odiaQ = setOf("କ'ଣ", "କଣ", "କି", "କାହିଁକି", "କେମିତି", "କେବେ", "କେଉଁ", "କଉଠି", "କିପରି")
+            if (tailTokens.any { it in odiaQ }) {
                 out += "?"
             }
         }
