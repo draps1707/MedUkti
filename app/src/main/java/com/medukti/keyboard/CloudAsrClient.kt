@@ -290,11 +290,11 @@ object CloudAsrClient {
                 val avgLogProb = seg.optDouble("avg_logprob", 0.0)
                 val segText = seg.optString("text", "").trim()
                 if (segText.isEmpty() || noSpeech > 0.65 || avgLogProb < -1.25) continue
-                val normCur = segText.lowercase().replace(Regex("[^a-z0-9\u0900-\u097F\s]"), "").trim()
+                val normCur = segText.lowercase().replace(Regex("[^a-z0-9\u0900-\u097F\\s]"), "").trim()
                 if (normCur.isEmpty()) continue
                 val prev = kept.lastOrNull()
                 if (prev != null) {
-                    val normPrev = prev.lowercase().replace(Regex("[^a-z0-9\u0900-\u097F\s]"), "").trim()
+                    val normPrev = prev.lowercase().replace(Regex("[^a-z0-9\u0900-\u097F\\s]"), "").trim()
                     if (normCur == normPrev || (normCur.length >= 16 && normPrev.contains(normCur))) continue
                     if (normPrev.length >= 16 && normCur.contains(normPrev)) {
                         kept[kept.lastIndex] = segText
