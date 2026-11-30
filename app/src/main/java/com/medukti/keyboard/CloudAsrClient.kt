@@ -261,7 +261,7 @@ object CloudAsrClient {
             if (language != null) writeField("language", language)
             writeField("response_format", "verbose_json")
             writeField("temperature", "0")
-            writeField("prompt", buildWhisperPrompt(ctx, isHinglish = (language == null)))
+            writeField("prompt", buildWhisperPrompt(ctx, isHinglish = (language == "hi")))
             out.write("--$boundary--\r\n".toByteArray())
         }
         val code = conn.responseCode
@@ -352,7 +352,7 @@ object CloudAsrClient {
             append("Fix Indian-English clinical history slips (such as 'apparently already' -> 'apparently alright'). ")
             append("Use the full clinical context to repair phonetic homophones, diseases, anatomical eponyms, and Indian/Odia V<->B, Z<->J, P<->F shifts: ")
             append("e.g., Norwegian's cabbage / Cross-States ke beej -> Norwegian scabies / crusted scabies, scabis -> scabies, Circle of Hebra, history of CBA -> history of CVA, ")
-            append("oseltamibhir -> Oseltamivir, carbimajol -> Carbimazole, epixabin -> Apixaban, libocytogen -> Levocetirizine, acyclovia -> Acyclovir, Sacubitril ablastin -> Sacubitril/valsartan, ")
+            append("oseltamibhir -> Oseltamivir, carbimajol -> Carbimazole, epixabin -> Apixaban, pexofenadine -> Fexofenadine, Ciproheptadine -> Cyproheptadine, libocytogen -> Levocetirizine, acyclovia -> Acyclovir, Sacubitril ablastin -> Sacubitril/valsartan, ")
             append("and OPD Hinglish history words (e.g. Buddha Moses -> budhe mareez, kaha kho ja raha hai -> kahaan khujli ho raha hai, sahiyad -> shayad, ansar -> answer, BP ko sodan sol -> BP ko sudden fall). ")
             append("Strictly spellcheck every clinical/drug/anatomy word and acronym (neprotic -> nephrotic, intracocular -> intraocular, pelor -> pallor, carotid aortri -> carotid artery, Abogrofen -> Ibuprofen, BHD after murmur -> VHD, PSG and -> PSGN), and reassemble comma- or space-split drug names (e.g. redni, solan + steroid -> Prednisolone). ")
             if (isHinglish && englishPass.isNotBlank()) {
@@ -458,7 +458,7 @@ object CloudAsrClient {
 
         Thread {
             try {
-                autoText = callGroqWhisper(ctx, wavBytes, language = null)
+                autoText = callGroqWhisper(ctx, wavBytes, language = "hi")
             } catch (e: Exception) {
                 autoErr = e
             } finally {
