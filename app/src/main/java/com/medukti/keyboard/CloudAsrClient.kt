@@ -11,6 +11,8 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.Normalizer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.sqrt
 import kotlin.math.tanh
 
@@ -56,7 +58,8 @@ object CloudAsrClient {
         Regex("""(?i)\bthe\s+current\s+medical\s+diagnosis\s+and\s+treatment\.?"""),
         Regex("""(?i)\bhi\s+guys!?"""),
         Regex("""(?i)\b(?:transcription|transcribed|translation|translated|subtitles|captioned)\s+by\b[^.?!\n]*[.?!]?"""),
-        Regex("""(?i)^\s*(?:hello!?\s*){2,}$""")
+        Regex("""(?i)^\s*(?:hello!?\s*){2,}$"""),
+        Regex("""(?i)\b(?:aplausos|música|gracias|sous-titres|merci\s+beaucoup)\b[.!?]*""")
     )
 
     fun isNetworkAvailable(ctx: Context): Boolean {
@@ -286,23 +289,33 @@ object CloudAsrClient {
                 val noSpeech = seg.optDouble("no_speech_prob", 0.0)
                 val avgLogProb = seg.optDouble("avg_logprob", 0.0)
                 val segText = seg.optString("text", "").trim()
-                if (segText.isNotEmpty() && noSpeech <= 0.75 && avgLogProb >= -1.6) {
-                    kept.add(segText)
+                if (segText.isEmpty() || noSpeech > 0.65 || avgLogProb < -1.25) continue
+                val normCur = segText.lowercase().replace(Regex("[^a-z0-9\u0900-\u097F\s]"), "").trim()
+                if (normCur.isEmpty()) continue
+                val prev = kept.lastOrNull()
+                if (prev != null) {
+                    val normPrev = prev.lowercase().replace(Regex("[^a-z0-9\u0900-\u097F\s]"), "").trim()
+                    if (normCur == normPrev || (normCur.length >= 16 && normPrev.contains(normCur))) continue
+                    if (normPrev.length >= 16 && normCur.contains(normPrev)) {
+                        kept[kept.lastIndex] = segText
+                        continue
+                    }
                 }
+                kept.add(segText)
             }
             return kept.joinToString(" ").trim()
         }
         return root.optString("text", "").trim()
     }
 
-    private fun callGroqChatOnce(apiKey: String, model: String, sysPrompt: String, rawText: String): Pair<Int, String> {
+    private fun callGroqChatOnce(apiKey: String, model: String, sysPrompt: String, rawText: String, reasoningEffort: String = "medium"): Pair<Int, String> {
         val payload = JSONObject().apply {
             put("model", model)
             put("temperature", 0.0)
             if (model.contains("gpt-oss", ignoreCase = true)) {
-                put("reasoning_effort", "low")
+                put("reasoning_effort", reasoningEffort)
             }
-            put("max_tokens", 1024)
+            put("max_tokens", 1536)
             put("messages", JSONArray().apply {
                 put(JSONObject().put("role", "system").put("content", sysPrompt))
                 put(JSONObject().put("role", "user").put("content", rawText))
@@ -323,14 +336,15 @@ object CloudAsrClient {
         return code to body
     }
 
-    private fun callGroqPolish(ctx: Context, rawText: String, cursorContext: String = "", isHinglish: Boolean = false): String {
+    private fun callGroqPolish(ctx: Context, rawText: String, cursorContext: String = "", isHinglish: Boolean = false, englishPass: String = ""): String {
         val apiKey = Prefs.getGroqKey(ctx)
         if (apiKey.isBlank() || rawText.isBlank()) return rawText
         val wordCount = rawText.trim().split(Regex("\\s+")).count { tok -> tok.any { it.isLetterOrDigit() } }
         if (wordCount < 2 && !isHinglish) return rawText
 
         val personal = Prefs.getPersonalDict(ctx).trim()
-        val candidates = MedicalNormalizer.findCandidateHints(ctx, rawText)
+        val combinedForHints = if (englishPass.isNotBlank()) "$rawText $englishPass" else rawText
+        val candidates = MedicalNormalizer.findCandidateHints(ctx, combinedForHints)
         val sysPrompt = buildString {
             append("You are an ultra-fast medical & Hinglish transcription polisher for an Indian doctor. ")
             append("Fix punctuation, capitalization, and spelling while keeping spoken 'um' and 'uh' fillers as-is. ")
@@ -339,7 +353,11 @@ object CloudAsrClient {
             append("Use the full clinical context to repair phonetic homophones, diseases, anatomical eponyms, and Indian/Odia V<->B, Z<->J, P<->F shifts: ")
             append("e.g., Norwegian's cabbage / Cross-States ke beej -> Norwegian scabies / crusted scabies, scabis -> scabies, Circle of Hebra, history of CBA -> history of CVA, ")
             append("oseltamibhir -> Oseltamivir, carbimajol -> Carbimazole, epixabin -> Apixaban, libocytogen -> Levocetirizine, acyclovia -> Acyclovir, Sacubitril ablastin -> Sacubitril/valsartan, ")
-            append("and OPD Hinglish history words (e.g. Buddha Moses -> budhe mareez, kaha kho ja raha hai -> kahaan khujli ho raha hai when discussing itching/skin). ")
+            append("and OPD Hinglish history words (e.g. Buddha Moses -> budhe mareez, kaha kho ja raha hai -> kahaan khujli ho raha hai, sahiyad -> shayad, ansar -> answer, BP ko sodan sol -> BP ko sudden fall). ")
+            append("Strictly spellcheck every clinical/drug/anatomy word and acronym (neprotic -> nephrotic, intracocular -> intraocular, pelor -> pallor, carotid aortri -> carotid artery, Abogrofen -> Ibuprofen, BHD after murmur -> VHD, PSG and -> PSGN), and reassemble comma- or space-split drug names (e.g. redni, solan + steroid -> Prednisolone). ")
+            if (isHinglish && englishPass.isNotBlank()) {
+                append("You are given TWO ASR passes of the SAME audio: [Hinglish Pass] captures natural Hindi phrasing, and [English/Medical Pass] captures exact English medical/drug terms. Fuse them into ONE clean natural Hinglish transcript—never duplicate sentences or output labels. ")
+            }
             append("Use sentence context so normal English/Hindi words are never wrongly replaced. ")
             if (isHinglish) {
                 append("The speaker is speaking natural Hinglish (mixed Hindi and English) with medical terms. Convert any Devanagari/Hindi script into natural Romanized Hinglish and keep English/medical/drug terms in crisp English. ")
@@ -365,9 +383,14 @@ object CloudAsrClient {
             append("Output ONLY the final cleaned text with zero commentary or quotes.")
         }
 
-        var (code, body) = callGroqChatOnce(apiKey, PRIMARY_LLM, sysPrompt, rawText)
+        val userContent = if (isHinglish && englishPass.isNotBlank() && !englishPass.equals(rawText, ignoreCase = true)) {
+            "[Hinglish Pass]: $rawText\n[English/Medical Pass]: $englishPass"
+        } else {
+            rawText
+        }
+        var (code, body) = callGroqChatOnce(apiKey, PRIMARY_LLM, sysPrompt, userContent, reasoningEffort = "medium")
         if (code == 429 || code in 500..599) {
-            val retry = callGroqChatOnce(apiKey, FALLBACK_LLM, sysPrompt, rawText)
+            val retry = callGroqChatOnce(apiKey, FALLBACK_LLM, sysPrompt, userContent, reasoningEffort = "low")
             code = retry.first
             body = retry.second
         }
@@ -393,6 +416,75 @@ object CloudAsrClient {
             return rawText
         }
         return content
+    }
+
+    private fun callGroqPolishOdia(ctx: Context, rawOdia: String): String {
+        val apiKey = Prefs.getGroqKey(ctx)
+        if (apiKey.isBlank() || rawOdia.isBlank()) return rawOdia
+        val wordCount = rawOdia.trim().split(Regex("\\s+")).size
+        if (wordCount < 2) return rawOdia
+        val sysPrompt = buildString {
+            append("You are a gentle Odia (ଓଡ଼ିଆ) transcription polisher for an Indian doctor from Odisha. ")
+            append("KEEP the speaker's exact casual conversational Odisha Odia wording and Odia script untouched—NEVER translate Odia into English or formal textbook Odia. ")
+            append("ONLY fix missing '।' or '?' punctuation and fix spelling of any embedded English medical/drug terms (like Paracetamol, Ceftriaxone, ECG, investigation). ")
+            append("Output ONLY the polished transcript with zero commentary.")
+        }
+        return try {
+            var (code, body) = callGroqChatOnce(apiKey, PRIMARY_LLM, sysPrompt, rawOdia, reasoningEffort = "low")
+            if (code == 429 || code in 500..599) {
+                val retry = callGroqChatOnce(apiKey, FALLBACK_LLM, sysPrompt, rawOdia, reasoningEffort = "low")
+                code = retry.first
+                body = retry.second
+            }
+            if (code !in 200..299) return rawOdia
+            val choices = JSONObject(body).optJSONArray("choices") ?: return rawOdia
+            if (choices.length() == 0) return rawOdia
+            val content = choices.getJSONObject(0).optJSONObject("message")?.optString("content", "")?.trim().orEmpty()
+            if (content.isBlank() || content.length > rawOdia.length * 2 + 40) return rawOdia
+            val rawHasOdia = rawOdia.any { it in '\u0B00'..'\u0B7F' }
+            val outHasOdia = content.any { it in '\u0B00'..'\u0B7F' }
+            if (rawHasOdia && !outHasOdia) return rawOdia
+            content
+        } catch (_: Exception) {
+            rawOdia
+        }
+    }
+
+    private fun transcribeHinglishDualPass(ctx: Context, wavBytes: ByteArray, cursorContext: String): String {
+        var autoText = ""
+        var enText = ""
+        var autoErr: Exception? = null
+        val latch = CountDownLatch(2)
+
+        Thread {
+            try {
+                autoText = callGroqWhisper(ctx, wavBytes, language = null)
+            } catch (e: Exception) {
+                autoErr = e
+            } finally {
+                latch.countDown()
+            }
+        }.start()
+
+        Thread {
+            try {
+                enText = callGroqWhisper(ctx, wavBytes, language = "en")
+            } catch (_: Exception) {
+                // English helper pass is optional; auto pass can still succeed
+            } finally {
+                latch.countDown()
+            }
+        }.start()
+
+        latch.await(22, TimeUnit.SECONDS)
+
+        if (autoText.isBlank() && enText.isBlank()) {
+            autoErr?.let { throw it }
+            return ""
+        }
+        val primary = if (autoText.isNotBlank()) autoText else enText
+        val secondary = if (autoText.isNotBlank()) enText else ""
+        return callGroqPolish(ctx, primary, cursorContext, isHinglish = true, englishPass = secondary)
     }
 
     private fun callElevenLabsOdia(ctx: Context, wavBytes: ByteArray): String {
@@ -557,11 +649,11 @@ object CloudAsrClient {
                         val stt = callGroqWhisper(ctx, wav, language = "en")
                         if (stt.isNotBlank()) callGroqPolish(ctx, stt, cursorContext, isHinglish = false) else ""
                     }
-                    AsrEngineType.HINGLISH -> {
-                        val stt = callGroqWhisper(ctx, wav, language = null)
-                        if (stt.isNotBlank()) callGroqPolish(ctx, stt, cursorContext, isHinglish = true) else ""
+                    AsrEngineType.HINGLISH -> transcribeHinglishDualPass(ctx, wav, cursorContext)
+                    AsrEngineType.ODIA -> {
+                        val rawOdia = callElevenLabsOdia(ctx, wav)
+                        if (rawOdia.isNotBlank()) callGroqPolishOdia(ctx, rawOdia) else ""
                     }
-                    AsrEngineType.ODIA -> callElevenLabsOdia(ctx, wav)
                 }
             }
             Result.success(postProcessTranscript(ctx, raw, engine))
