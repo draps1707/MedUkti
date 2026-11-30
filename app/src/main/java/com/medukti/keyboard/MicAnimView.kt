@@ -66,7 +66,7 @@ class MicAnimView @JvmOverloads constructor(
     }
 
     fun updateAudioLevel(rms: Float, isSpeech: Boolean) {
-        targetLevel = (rms / 0.055f).coerceIn(0.08f, 1.0f)
+        targetLevel = (rms / 0.022f).coerceIn(0.12f, 1.0f)
         speechActive = isSpeech
     }
 
@@ -107,7 +107,7 @@ class MicAnimView @JvmOverloads constructor(
             for (i in 0 until 4) {
                 val wave = 0.5f + 0.5f * sin(w - i * 1.15f)
                 val target = if (active) {
-                    (0.28f + lvl * (0.35f + 0.37f * wave)).coerceIn(0.22f, 1.0f)
+                    (0.34f + lvl * (0.30f + 0.36f * wave)).coerceIn(0.28f, 1.0f)
                 } else {
                     0.20f + 0.08f * wave
                 }

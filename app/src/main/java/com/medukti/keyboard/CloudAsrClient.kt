@@ -288,7 +288,7 @@ object CloudAsrClient {
         val sysPrompt = buildString {
             append("You are an ultra-fast medical & Hinglish transcription polisher for an Indian doctor. ")
             append("Fix punctuation, capitalization, and spelling while keeping spoken 'um' and 'uh' fillers as-is. ")
-            append("Do NOT force a trailing period at the end of an incomplete clause (like 'planning to give him' or 'started on'), and use commas between drug/item lists instead of periods. ")
+            append("Always end complete sentences with a period '.' or question mark '?'. Only omit a trailing period if the speaker stopped mid-clause before a preposition or verb (like 'planning to give him' or 'started on'), and use commas between drug/item lists instead of periods. ")
             append("Fix Indian-English clinical history slips (such as 'apparently already' -> 'apparently alright'). ")
             append("Watch for Indian-English & Hindi-phonetic ASR shifts on drug names: bh<->v (oseltamibhir->Oseltamivir), z<->j (carbimajol->Carbimazole), ph/p<->f (epixabin->Apixaban), libocytogen/levocitrizine->Levocetirizine, dropped -r endings (acyclovia->Acyclovir), and 2-word splits (Sacubitril ablastin->Sacubitril/valsartan). ")
             append("Use sentence context so normal English/Hindi words are never wrongly replaced. ")

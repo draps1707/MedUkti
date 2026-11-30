@@ -249,7 +249,7 @@ class MedUktiImeService : InputMethodService() {
         }
         refreshModeUi()
         activeResolvedEngine.set(Prefs.getEngine(this))
-        if (vadConsumerJob?.isActive != true) {
+        if (!isListening.get() && vadConsumerJob?.isActive != true) {
             isProcessing = false
             setMicUiState(MicUiState.IDLE)
         }
@@ -272,6 +272,12 @@ class MedUktiImeService : InputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        // Do NOT stop listening here: apps like Gemini fire onFinishInputView during scroll refreshes
+        // while the keyboard window remains open. Actual close cleanup runs in onWindowHidden().
+    }
+
+    override fun onWindowHidden() {
+        super.onWindowHidden()
         pendingAutoListenJob?.cancel()
         pendingModeRestartRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingModeRestartRunnable = null
@@ -510,15 +516,24 @@ class MedUktiImeService : InputMethodService() {
 
         vadConsumerJob = serviceScope.launch(Dispatchers.IO) {
             for ((seg, segEngine) in segmentChannel) {
-                val cursorCtx = withContext(Dispatchers.Main) {
-                    currentInputConnection?.getTextBeforeCursor(180, 0)?.toString()?.trim().orEmpty()
-                }
-                val res = CloudAsrClient.transcribeFinal(this@MedUktiImeService, segEngine, seg, cursorCtx)
-                res.onSuccess { text ->
-                    if (text.isNotEmpty()) commitTranscript(text)
-                }.onFailure { err ->
+                mainHandler.post { setMicUiState(MicUiState.POLISHING) }
+                try {
+                    val cursorCtx = withContext(Dispatchers.Main) {
+                        currentInputConnection?.getTextBeforeCursor(180, 0)?.toString()?.trim().orEmpty()
+                    }
+                    val res = CloudAsrClient.transcribeFinal(this@MedUktiImeService, segEngine, seg, cursorCtx)
+                    res.onSuccess { text ->
+                        if (text.isNotEmpty()) commitTranscript(text)
+                    }.onFailure { err ->
+                        mainHandler.post {
+                            Toast.makeText(this@MedUktiImeService, err.message ?: "Network error", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } finally {
                     mainHandler.post {
-                        Toast.makeText(this@MedUktiImeService, err.message ?: "Network error", Toast.LENGTH_SHORT).show()
+                        if (isListening.get()) {
+                            setMicUiState(MicUiState.LISTENING)
+                        }
                     }
                 }
             }
