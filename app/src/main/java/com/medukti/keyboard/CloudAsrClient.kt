@@ -12,6 +12,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.text.Normalizer
 import kotlin.math.sqrt
+import kotlin.math.tanh
 
 object CloudAsrClient {
 
@@ -79,15 +80,56 @@ object CloudAsrClient {
         return sqrt(sumSq / len).toFloat()
     }
 
-    private fun normalizeGain(samples: FloatArray): FloatArray {
+    private fun trimTrailingSilence(samples: FloatArray): FloatArray {
+        if (samples.size <= 8000) return samples
+        val frame = 512
+        var lastActiveEnd = samples.size
+        var pos = samples.size - frame
+        while (pos >= 4000) {
+            if (computeRms(samples, pos, frame) >= 0.003f) {
+                lastActiveEnd = (pos + frame + 4000).coerceAtMost(samples.size) // keep ~0.25s natural tail
+                break
+            }
+            pos -= frame
+        }
+        return if (lastActiveEnd < samples.size) samples.copyOf(lastActiveEnd) else samples
+    }
+
+    private fun normalizeGain(rawSamples: FloatArray): FloatArray {
+        val samples = trimTrailingSilence(rawSamples)
         if (samples.isEmpty()) return samples
-        val rms = computeRms(samples)
-        if (rms < 0.006f) return samples
-        val gain = if (rms in 0.0015f..0.055f) (0.065f / rms).coerceAtMost(4.0f) else 1.0f
-        if (gain == 1.0f) return samples
+        // Measure active-speech RMS across 32ms frames so silence padding never dilutes soft speech
+        val frame = 512
+        val frameRms = ArrayList<Float>((samples.size / frame) + 1)
+        var pos = 0
+        while (pos + frame <= samples.size) {
+            frameRms.add(computeRms(samples, pos, frame))
+            pos += frame
+        }
+        val activeRms = if (frameRms.isNotEmpty()) {
+            frameRms.sort()
+            val topStart = (frameRms.size * 7) / 10
+            var sum = 0f
+            var cnt = 0
+            for (i in topStart until frameRms.size) {
+                sum += frameRms[i]
+                cnt++
+            }
+            if (cnt > 0) sum / cnt else computeRms(samples)
+        } else {
+            computeRms(samples)
+        }
+        if (activeRms < 0.0015f) return samples
+        val gain = if (activeRms < 0.10f) (0.10f / activeRms).coerceAtMost(8.0f) else 1.0f
+        if (gain <= 1.05f) return samples
         val out = FloatArray(samples.size)
         for (i in samples.indices) {
-            out[i] = (samples[i] * gain).coerceIn(-0.95f, 0.95f)
+            val v = samples[i] * gain
+            out[i] = if (v > 0.85f || v < -0.85f) {
+                (tanh(v.toDouble()) * 0.96).toFloat()
+            } else {
+                v
+            }
         }
         return out
     }
@@ -167,8 +209,12 @@ object CloudAsrClient {
         }
     }
 
-    private fun buildWhisperPrompt(ctx: Context): String {
-        val universalTerms = "Tab., Inj., Cap., SpO2, BP, Dyspnoea, Oedema, Ceftriaxone, Levocetirizine, Ivermectin, Permethrin, Piperacillin, Tazobactam, Augmentin, Azithromycin, Empagliflozin, Dapagliflozin, Sitagliptin, Semaglutide, Apixaban, Sacubitril/valsartan, Metformin, Paracetamol"
+    private fun buildWhisperPrompt(ctx: Context, isHinglish: Boolean = false): String {
+        val universalTerms = if (isHinglish) {
+            "Sir, patient ko bukhar, khujli, sujan, saans phoolna, pet dard hai. Budhe mareez ka history of CVA, diabetes, COPD, CKD, cirrhosis, scabies, Norwegian scabies, crusted scabies, Circle of Hebra. Tab., Inj., Cap., SpO2, BP, Ceftriaxone, Levocetirizine, Ivermectin, Permethrin, Metformin, Dapagliflozin, Sitagliptin, Semaglutide, Paracetamol."
+        } else {
+            "Tab., Inj., Cap., SpO2, BP, CVA, COPD, CKD, Dyspnoea, Oedema, Scabies, Norwegian scabies, Crusted scabies, Circle of Hebra, Ceftriaxone, Levocetirizine, Ivermectin, Permethrin, Piperacillin, Tazobactam, Augmentin, Azithromycin, Empagliflozin, Dapagliflozin, Sitagliptin, Semaglutide, Apixaban, Sacubitril/valsartan, Metformin, Paracetamol."
+        }
         val personal = Prefs.getPersonalDict(ctx)
         val customTerms = if (personal.isBlank()) emptyList() else personal.lines()
             .mapNotNull { line ->
@@ -176,8 +222,8 @@ object CloudAsrClient {
                 if (idx > 0) line.substring(idx + 1).trim().takeIf { it.isNotEmpty() } else null
             }
             .distinct()
-            .take(25)
-        val combined = if (customTerms.isEmpty()) universalTerms else "${customTerms.joinToString(", ")}, $universalTerms"
+            .take(20)
+        val combined = if (customTerms.isEmpty()) universalTerms else "${customTerms.joinToString(", ")}. $universalTerms"
         return combined.take(750)
     }
 
@@ -212,7 +258,7 @@ object CloudAsrClient {
             if (language != null) writeField("language", language)
             writeField("response_format", "verbose_json")
             writeField("temperature", "0")
-            writeField("prompt", buildWhisperPrompt(ctx))
+            writeField("prompt", buildWhisperPrompt(ctx, isHinglish = (language == null)))
             out.write("--$boundary--\r\n".toByteArray())
         }
         val code = conn.responseCode
@@ -290,7 +336,10 @@ object CloudAsrClient {
             append("Fix punctuation, capitalization, and spelling while keeping spoken 'um' and 'uh' fillers as-is. ")
             append("Always end complete sentences with a period '.' or question mark '?'. Only omit a trailing period if the speaker stopped mid-clause before a preposition or verb (like 'planning to give him' or 'started on'), and use commas between drug/item lists instead of periods. ")
             append("Fix Indian-English clinical history slips (such as 'apparently already' -> 'apparently alright'). ")
-            append("Watch for Indian-English & Hindi-phonetic ASR shifts on drug names: bh<->v (oseltamibhir->Oseltamivir), z<->j (carbimajol->Carbimazole), ph/p<->f (epixabin->Apixaban), libocytogen/levocitrizine->Levocetirizine, dropped -r endings (acyclovia->Acyclovir), and 2-word splits (Sacubitril ablastin->Sacubitril/valsartan). ")
+            append("Use the full clinical context to repair phonetic homophones, diseases, anatomical eponyms, and Indian/Odia V<->B, Z<->J, P<->F shifts: ")
+            append("e.g., Norwegian's cabbage / Cross-States ke beej -> Norwegian scabies / crusted scabies, scabis -> scabies, Circle of Hebra, history of CBA -> history of CVA, ")
+            append("oseltamibhir -> Oseltamivir, carbimajol -> Carbimazole, epixabin -> Apixaban, libocytogen -> Levocetirizine, acyclovia -> Acyclovir, Sacubitril ablastin -> Sacubitril/valsartan, ")
+            append("and OPD Hinglish history words (e.g. Buddha Moses -> budhe mareez, kaha kho ja raha hai -> kahaan khujli ho raha hai when discussing itching/skin). ")
             append("Use sentence context so normal English/Hindi words are never wrongly replaced. ")
             if (isHinglish) {
                 append("The speaker is speaking natural Hinglish (mixed Hindi and English) with medical terms. Convert any Devanagari/Hindi script into natural Romanized Hinglish and keep English/medical/drug terms in crisp English. ")
