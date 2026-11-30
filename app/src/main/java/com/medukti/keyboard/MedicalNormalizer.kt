@@ -50,6 +50,11 @@ object MedicalNormalizer {
 
     private val PHONETIC_AND_SPELLING_BRIDGES = linkedMapOf(
         "s p o 2" to "SpO2",
+        "crate bite" to "krait bite",
+        "crate fight" to "krait bite",
+        "ankle closure glaucoma" to "angle-closure glaucoma",
+        "ankle closure" to "angle-closure",
+        "digestive gem" to "digestive enzyme",
         "spo 2" to "SpO2",
         "spo2" to "SpO2",
         "uti" to "UTI",
@@ -943,7 +948,7 @@ object MedicalNormalizer {
         if (rawText.isBlank()) return emptyList()
         val tokens = rawText.split(Regex("\\s+")).map {
             it.trim().trimEnd('.', ',', ';', ':', '?', '!', ')').trimStart('(').lowercase()
-        }.filter { it.length >= 4 }
+        }.filter { it.length >= 2 }
 
         val hints = LinkedHashSet<String>()
         fun addSkeletonMatches(word: String) {
@@ -964,10 +969,10 @@ object MedicalNormalizer {
         }
 
         for (i in tokens.indices) {
-            addSkeletonMatches(tokens[i])
-            if (i + 1 < tokens.size) {
+            if (tokens[i].length >= 4) addSkeletonMatches(tokens[i])
+            if (i + 1 < tokens.size && hints.size < 15) {
                 val joined = tokens[i] + tokens[i + 1]
-                if (joined.length >= 8) addSkeletonMatches(joined)
+                if (joined.length >= 7) addSkeletonMatches(joined)
             }
             if (hints.size >= 15) break
         }

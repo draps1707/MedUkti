@@ -359,7 +359,7 @@ object CloudAsrClient {
             append("e.g., Norwegian's cabbage / Cross-States ke beej -> Norwegian scabies / crusted scabies, scabis -> scabies, Circle of Hebra, history of CBA -> history of CVA, ")
             append("oseltamibhir -> Oseltamivir, carbimajol -> Carbimazole, epixabin -> Apixaban, pexofenadine -> Fexofenadine, Ciproheptadine -> Cyproheptadine, libocytogen -> Levocetirizine, acyclovia -> Acyclovir, Sacubitril ablastin -> Sacubitril/valsartan, ")
             append("and OPD Hinglish history words (e.g. Buddha Moses -> budhe mareez, kaha kho ja raha hai -> kahaan khujli ho raha hai, sahiyad -> shayad, ansar -> answer, BP ko sodan sol -> BP ko sudden fall). ")
-            append("Strictly spellcheck every clinical/drug/anatomy word and acronym (neprotic -> nephrotic, intracocular -> intraocular, pelor -> pallor, carotid aortri -> carotid artery, Abogrofen -> Ibuprofen, BHD after murmur -> VHD, PSG and -> PSGN), and reassemble comma- or space-split drug names (e.g. redni, solan + steroid -> Prednisolone). ")
+            append("Strictly spellcheck every clinical/drug/anatomy word and acronym (neprotic -> nephrotic, intracocular -> intraocular, pelor -> pallor, carotid aortri -> carotid artery, Abogrofen -> Ibuprofen, BHD after murmur -> VHD, PSG and -> PSGN), and reassemble comma- or space-split drug names and Hindi-homophone splits (e.g. redni, solan + steroid -> Prednisolone, prima koi near G6PD/malaria -> Primaquine, crate bite -> krait bite, ankle closure glaucoma -> angle-closure glaucoma, digestive Gem -> digestive enzyme). ")
             if (isHinglish && englishPass.isNotBlank()) {
                 append("You are given TWO ASR passes of the SAME audio: [Hinglish Pass] captures natural Hindi phrasing, and [English/Medical Pass] captures exact English medical/drug terms. Fuse them into ONE clean natural Hinglish transcript—never duplicate sentences or output labels. ")
             }
@@ -481,7 +481,7 @@ object CloudAsrClient {
             }
         }.start()
 
-        latch.await(22, TimeUnit.SECONDS)
+        latch.await(12, TimeUnit.SECONDS)
 
         if (autoText.isBlank() && enText.isBlank()) {
             autoErr?.let { throw it }

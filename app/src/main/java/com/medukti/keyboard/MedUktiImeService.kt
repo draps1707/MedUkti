@@ -731,7 +731,7 @@ class MedUktiImeService : InputMethodService() {
                         isProcessing = true
                         setMicUiState(MicUiState.POLISHING)
                         mainHandler.removeCallbacks(processingWatchdog)
-                        mainHandler.postDelayed(processingWatchdog, 15000L)
+                        mainHandler.postDelayed(processingWatchdog, 25000L)
                     } else {
                         isProcessing = false
                         setMicUiState(MicUiState.IDLE)
@@ -751,6 +751,6 @@ class MedUktiImeService : InputMethodService() {
         isListening.set(false)
         setMicUiState(MicUiState.POLISHING)
         mainHandler.removeCallbacks(processingWatchdog)
-        mainHandler.postDelayed(processingWatchdog, 15000L)
+        mainHandler.postDelayed(processingWatchdog, 25000L)
     }
 }
