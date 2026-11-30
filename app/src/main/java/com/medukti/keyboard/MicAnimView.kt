@@ -4,18 +4,18 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.RectF
 import android.util.AttributeSet
 import android.view.Choreographer
 import android.view.View
-import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.sin
 
 /**
- * Hardware-synced 120 Hz animation view for MedUkti's Mic pill.
- * - LISTENING: 120 Hz spring-smoothed 4-bar voice-reactive equalizer.
- * - POLISHING: Snappy 120 Hz bouncing-dot -> expanding round-cap ring -> contracting dot loop.
+ * Hardware-synced 120 Hz minimalist 9-dot hardware-LED animation view for MedUkti's Mic pill.
+ * - LISTENING: 9-dot symmetrical voice ripple outward from center (radius, height, brightness).
+ * - POLISHING: Exact same 9 dots with a smooth 3-dot luminous comet sweep left -> right -> left.
  */
 class MicAnimView @JvmOverloads constructor(
     context: Context,
@@ -25,31 +25,24 @@ class MicAnimView @JvmOverloads constructor(
 
     enum class Mode { IDLE, LISTENING, POLISHING }
 
+    private val dotCount = 9
+    private val centerIdx = 4f
+
     private var mode = Mode.IDLE
     private var running = false
     private var lastFrameNanos = 0L
     private var elapsedSec = 0f
 
-    @Volatile private var targetLevel = 0.08f
+    @Volatile private var targetLevel = 0.12f
     @Volatile private var speechActive = false
+    private var smoothLevel = 0.12f
 
-    private val barHeights = FloatArray(4) { 0.25f }
-    private val arcRect = RectF()
-
-    private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-    }
-
-    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-    }
+    private val dotRadii = FloatArray(dotCount) { 0.35f }
+    private val dotOffsets = FloatArray(dotCount) { 0f }
+    private val dotAlphas = FloatArray(dotCount) { 0.55f }
 
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FDE68A")
+        color = Color.WHITE
         style = Paint.Style.FILL
     }
 
@@ -66,7 +59,7 @@ class MicAnimView @JvmOverloads constructor(
     }
 
     fun updateAudioLevel(rms: Float, isSpeech: Boolean) {
-        targetLevel = (rms / 0.022f).coerceIn(0.12f, 1.0f)
+        targetLevel = (rms / 0.022f).coerceIn(0.10f, 1.0f)
         speechActive = isSpeech
     }
 
@@ -99,105 +92,84 @@ class MicAnimView @JvmOverloads constructor(
         lastFrameNanos = frameTimeNanos
         elapsedSec += dt
 
-        if (mode == Mode.LISTENING) {
-            val lvl = targetLevel
-            val active = speechActive
-            val smooth = 1.0f - exp(-24.0f * dt)
-            val w = elapsedSec * 9.5f
-            for (i in 0 until 4) {
-                val wave = 0.5f + 0.5f * sin(w - i * 1.15f)
-                val target = if (active) {
-                    (0.34f + lvl * (0.30f + 0.36f * wave)).coerceIn(0.28f, 1.0f)
-                } else {
-                    0.20f + 0.08f * wave
+        val smooth = 1.0f - exp(-22.0f * dt)
+        val desiredLvl = if (speechActive) targetLevel else 0.12f
+        smoothLevel += (desiredLvl - smoothLevel) * smooth
+
+        when (mode) {
+            Mode.IDLE -> Unit
+            Mode.LISTENING -> {
+                val lvl = smoothLevel
+                val active = speechActive
+                val w = elapsedSec * if (active) 9.5f else 4.2f
+                for (i in 0 until dotCount) {
+                    val dist = abs(i - centerIdx) // 0..4
+                    val centerFalloff = 1.0f - (dist / 4.6f)
+                    val wave = sin(w - dist * 0.95f)
+                    val pulse = 0.5f + 0.5f * wave
+
+                    val tRadius = if (active) {
+                        (0.32f + lvl * centerFalloff * (0.45f + 0.35f * pulse)).coerceIn(0.28f, 1.0f)
+                    } else {
+                        (0.26f + 0.14f * centerFalloff * pulse).coerceIn(0.24f, 0.48f)
+                    }
+                    val tOffset = if (active) {
+                        wave * lvl * centerFalloff
+                    } else {
+                        wave * 0.16f * centerFalloff
+                    }
+                    val tAlpha = if (active) {
+                        (0.42f + 0.58f * centerFalloff * (0.45f + 0.55f * pulse)).coerceIn(0.35f, 1.0f)
+                    } else {
+                        (0.38f + 0.32f * centerFalloff * pulse).coerceIn(0.35f, 0.78f)
+                    }
+
+                    dotRadii[i] += (tRadius - dotRadii[i]) * smooth
+                    dotOffsets[i] += (tOffset - dotOffsets[i]) * smooth
+                    dotAlphas[i] += (tAlpha - dotAlphas[i]) * smooth
                 }
-                barHeights[i] += (target - barHeights[i]) * smooth
+            }
+            Mode.POLISHING -> {
+                // Smooth 3-dot luminous comet sweeping left -> right -> left across the exact same 9 dots
+                val sweepPos = (0.5f - 0.5f * cos(elapsedSec * 5.2f)) * (dotCount - 1)
+                for (i in 0 until dotCount) {
+                    val d = abs(i - sweepPos)
+                    val glow = exp((-d * d) / 1.45f)
+                    val tRadius = 0.30f + 0.65f * glow
+                    val tAlpha = 0.28f + 0.72f * glow
+                    dotRadii[i] += (tRadius - dotRadii[i]) * smooth
+                    dotOffsets[i] += (0f - dotOffsets[i]) * smooth
+                    dotAlphas[i] += (tAlpha - dotAlphas[i]) * smooth
+                }
             }
         }
         invalidate()
         Choreographer.getInstance().postFrameCallback(this)
     }
 
-    private fun easeInOut(t: Float): Float {
-        val x = t.coerceIn(0f, 1f)
-        return x * x * (3f - 2f * x)
-    }
-
-    private fun bounceOut(t: Float): Float {
-        val x = t.coerceIn(0f, 1f)
-        return when {
-            x < 1f / 2.75f -> 7.5625f * x * x
-            x < 2f / 2.75f -> { val k = x - 1.5f / 2.75f; 7.5625f * k * k + 0.75f }
-            x < 2.5f / 2.75f -> { val k = x - 2.25f / 2.75f; 7.5625f * k * k + 0.9375f }
-            else -> { val k = x - 2.625f / 2.75f; 7.5625f * k * k + 0.984375f }
-        }
-    }
-
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = width.toFloat()
         val h = height.toFloat()
-        if (w <= 0f || h <= 0f) return
+        if (w <= 0f || h <= 0f || mode == Mode.IDLE) return
 
-        when (mode) {
-            Mode.IDLE -> Unit
-            Mode.LISTENING -> {
-                val density = resources.displayMetrics.density
-                val strokeW = 4.2f * density
-                barPaint.strokeWidth = strokeW
-                barPaint.color = if (speechActive) Color.WHITE else Color.parseColor("#D1FAE5")
-                val gap = 4.6f * density
-                val totalW = strokeW * 4f + gap * 3f
-                val startX = (w - totalW) * 0.5f + strokeW * 0.5f
-                val maxH = (h - strokeW * 1.6f).coerceAtLeast(4f * density)
-                val cy = h * 0.5f
-                for (i in 0 until 4) {
-                    val half = (maxH * barHeights[i]) * 0.5f
-                    val x = startX + i * (strokeW + gap)
-                    canvas.drawLine(x, cy - half, x, cy + half, barPaint)
-                }
-            }
-            Mode.POLISHING -> {
-                val density = resources.displayMetrics.density
-                val strokeW = 2.8f * density
-                ringPaint.strokeWidth = strokeW
-                ringPaint.color = Color.WHITE
+        val density = resources.displayMetrics.density
+        val padX = 11f * density
+        val usableW = (w - padX * 2f).coerceAtLeast(24f * density)
+        val stepX = usableW / (dotCount - 1)
+        val maxR = (3.4f * density).coerceAtMost(stepX * 0.36f)
+        val minR = 1.55f * density
+        val maxLift = (h * 0.24f).coerceAtMost(6.5f * density)
+        val cy = h * 0.5f
 
-                val size = minOf(w, h) - strokeW * 2.2f
-                val cx = w * 0.5f
-                val cy = h * 0.5f
-                val r = size * 0.5f
-                arcRect.set(cx - r, cy - r, cx + r, cy + r)
+        dotPaint.color = if (mode == Mode.POLISHING) Color.parseColor("#FFFBEB") else Color.WHITE
 
-                // Snappy 0.92s cycle: dot bounce -> expand arc -> full ring -> contract to dot
-                val cycle = 0.92f
-                val p = (elapsedSec % cycle) / cycle
-
-                when {
-                    p < 0.16f -> {
-                        val b = bounceOut(p / 0.16f)
-                        val y = cy - r * 0.35f * (1f - b) + r * b
-                        canvas.drawCircle(cx, y, strokeW * 0.65f, dotPaint)
-                    }
-                    p < 0.54f -> {
-                        val t = easeInOut((p - 0.16f) / 0.38f)
-                        val startAngle = 90f + 180f * t
-                        val sweep = (2f + 358f * t).coerceAtMost(360f)
-                        canvas.drawArc(arcRect, startAngle, sweep, false, ringPaint)
-                    }
-                    p < 0.88f -> {
-                        val t = easeInOut((p - 0.54f) / 0.34f)
-                        val startAngle = 270f + 360f * t
-                        val sweep = (360f * (1f - t)).coerceAtLeast(2f)
-                        canvas.drawArc(arcRect, startAngle, sweep, false, ringPaint)
-                    }
-                    else -> {
-                        val b = bounceOut((p - 0.88f) / 0.12f)
-                        val y = (cy - r) + (2f * r) * b
-                        canvas.drawCircle(cx, y, strokeW * 0.65f, dotPaint)
-                    }
-                }
-            }
+        for (i in 0 until dotCount) {
+            val cx = padX + i * stepX
+            val r = minR + (maxR - minR) * dotRadii[i]
+            val y = cy - dotOffsets[i] * maxLift
+            dotPaint.alpha = (dotAlphas[i] * 255f).toInt().coerceIn(55, 255)
+            canvas.drawCircle(cx, y, r, dotPaint)
         }
     }
 }

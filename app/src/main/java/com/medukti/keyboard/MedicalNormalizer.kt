@@ -783,7 +783,15 @@ object MedicalNormalizer {
         t = t.replace(Regex("(?i)\\bt\\s+d\\s+s\\b"), "TDS")
         t = t.replace(Regex("(?i)\\b(?:vanampyl|one ample|1 ample)\\b"), "1 ampoule")
         // Rx prefixes before drug/word
-        t = t.replace(Regex("(?i)\\b(?:tab|tablet)\\s+(?=[A-Za-z])"), "Tab. ")
+        if (engine == AsrEngineType.HINGLISH) {
+            t = t.replace(Regex("(?i)\\btablet\\s+(?=[A-Za-z])"), "Tab. ")
+            t = Regex("(?i)\\btab\\s+([A-Za-z][A-Za-z0-9-]*)").replace(t) { m ->
+                val nxt = m.groupValues[1]
+                if (nxt.lowercase() in drugTermsLower) "Tab. $nxt" else m.value
+            }
+        } else {
+            t = t.replace(Regex("(?i)\\b(?:tab|tablet)\\s+(?=[A-Za-z])"), "Tab. ")
+        }
         t = t.replace(Regex("(?i)\\b(?:inj|injection)\\s+(?=[A-Za-z])"), "Inj. ")
         t = t.replace(Regex("(?i)\\b(?:cap|capsule)\\s+(?=[A-Za-z])"), "Cap. ")
         t = t.replace(Regex("(?i)\\b(?:syp|syrup)\\s+(?=[A-Za-z])"), "Syp. ")
