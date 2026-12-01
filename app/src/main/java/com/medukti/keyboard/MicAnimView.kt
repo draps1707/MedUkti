@@ -232,7 +232,7 @@ class MicAnimView @JvmOverloads constructor(
                 0x00FBBF24,
                 0x00FBBF24,
                 0x52FBBF24,
-                0x8CFEF08A,
+                0x8CFEF08A.toInt(),
                 0x00FFFFFF
             ),
             floatArrayOf(0f, 0.70f, 0.86f, 0.96f, 1f)

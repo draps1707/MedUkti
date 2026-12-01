@@ -146,7 +146,7 @@
             android:layout_width="44dp"
             android:layout_height="42dp"
             android:layout_marginStart="4dp"
-            android:background="@drawable/bg_key_accent"
+            android:background="@drawable/bg_key_enter"
             android:gravity="center"
             android:text="↵"
             android:textColor="#FFFFFF"
