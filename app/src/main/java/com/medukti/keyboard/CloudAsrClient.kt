@@ -359,7 +359,7 @@ object CloudAsrClient {
             append("e.g., Norwegian's cabbage / Cross-States ke beej -> Norwegian scabies / crusted scabies, scabis -> scabies, Circle of Hebra, history of CBA -> history of CVA, ")
             append("oseltamibhir -> Oseltamivir, carbimajol -> Carbimazole, epixabin -> Apixaban, pexofenadine -> Fexofenadine, Ciproheptadine -> Cyproheptadine, libocytogen -> Levocetirizine, acyclovia -> Acyclovir, Sacubitril ablastin -> Sacubitril/valsartan, ")
             append("and OPD Hinglish history words (e.g. Buddha Moses -> budhe mareez, kaha kho ja raha hai -> kahaan khujli ho raha hai, sahiyad -> shayad, ansar -> answer, BP ko sodan sol -> BP ko sudden fall). ")
-            append("Strictly spellcheck every clinical/drug/anatomy word and acronym (neprotic -> nephrotic, intracocular -> intraocular, pelor -> pallor, carotid aortri -> carotid artery, Abogrofen -> Ibuprofen, BHD after murmur -> VHD, PSG and -> PSGN), and reassemble comma- or space-split drug names and Hindi-homophone splits (e.g. redni, solan + steroid -> Prednisolone, prima koi near G6PD/malaria -> Primaquine, crate bite -> krait bite, ankle closure glaucoma -> angle-closure glaucoma, digestive Gem -> digestive enzyme). ")
+            append("Strictly spellcheck every clinical/drug/anatomy word and acronym (neprotic -> nephrotic, intracocular -> intraocular, pelor -> pallor, carotid aortri -> carotid artery, Abogrofen -> Ibuprofen, BHD after murmur -> VHD, PSG and -> PSGN), and reassemble comma- or space-split drug names and Hindi-homophone splits (e.g. redni, solan + steroid -> Prednisolone, prima koi near G6PD/malaria -> Primaquine, crate bite -> krait bite, ankle closure glaucoma -> angle-closure glaucoma, digestive Gem -> digestive enzyme, Dantrolin -> Dantrolene, Rotavirin -> Drotaverine, isophagic gastro-diuretoscopy -> esophagogastroduodenoscopy, Pemetrexed disodium). ")
             if (isHinglish && englishPass.isNotBlank()) {
                 append("You are given TWO ASR passes of the SAME audio: [Hinglish Pass] captures natural Hindi phrasing, and [English/Medical Pass] captures exact English medical/drug terms. Fuse them into ONE clean natural Hinglish transcript—never duplicate sentences or output labels. ")
             }
@@ -370,15 +370,7 @@ object CloudAsrClient {
                 append("The speaker is an Indian doctor dictating clinical notes in Indian-accented English with medical and drug terms. ")
             }
             append("If the input is unclear, return it unchanged—never ask for text or reply conversationally. Never output Devanagari, Korean, Japanese, or other foreign scripts. ")
-            val ctxTail = cursorContext.replace("\n", " ").replace("\"", "'").trim().takeLast(140)
-            if (ctxTail.isNotEmpty()) {
-                val midClause = !ctxTail.endsWith(".") && !ctxTail.endsWith("?") && !ctxTail.endsWith("!") && !ctxTail.endsWith("।")
-                if (midClause) {
-                    append("Preceding text before cursor ended mid-sentence (\"$ctxTail\"); continue naturally with lowercase/commas unless a proper noun or drug name, and NEVER repeat the preceding text. ")
-                } else {
-                    append("Preceding text already typed before cursor (use ONLY for continuity and spelling; NEVER repeat it): \"$ctxTail\". ")
-                }
-            }
+            // Preceding cursorContext intentionally omitted to prevent LLM echo/repetition loops.
             if (candidates.isNotEmpty()) {
                 append("Candidate Indian formulary/clinical terms that may match this audio: ${candidates.joinToString(", ")}. ")
             }

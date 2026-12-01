@@ -120,37 +120,36 @@
                 android:visibility="visible" />
         </LinearLayout>
 
-        <TextView
+        <ImageView
             android:id="@+id/keyPaste"
             android:layout_width="40dp"
             android:layout_height="42dp"
             android:background="@drawable/bg_key_action"
-            android:gravity="center"
-            android:text="📋"
-            android:textColor="#E2E8F0"
-            android:textSize="15sp" />
+            android:contentDescription="Paste"
+            android:padding="10dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_key_paste" />
 
-        <TextView
+        <ImageView
             android:id="@+id/keyBackspace"
             android:layout_width="42dp"
             android:layout_height="42dp"
             android:layout_marginStart="4dp"
             android:background="@drawable/bg_key_action"
-            android:gravity="center"
-            android:text="⌫"
-            android:textColor="#E2E8F0"
-            android:textSize="17sp" />
+            android:contentDescription="Backspace"
+            android:padding="10dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_key_backspace" />
 
-        <TextView
+        <ImageView
             android:id="@+id/keyEnter"
             android:layout_width="44dp"
             android:layout_height="42dp"
             android:layout_marginStart="4dp"
             android:background="@drawable/bg_key_enter"
-            android:gravity="center"
-            android:text="↵"
-            android:textColor="#FFFFFF"
-            android:textSize="19sp"
-            android:textStyle="bold" />
+            android:contentDescription="Enter"
+            android:padding="10dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_key_enter" />
     </LinearLayout>
 </LinearLayout>
