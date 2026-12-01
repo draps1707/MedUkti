@@ -361,7 +361,7 @@ object CloudAsrClient {
             append("and OPD Hinglish history words (e.g. Buddha Moses -> budhe mareez, kaha kho ja raha hai -> kahaan khujli ho raha hai, sahiyad -> shayad, ansar -> answer, BP ko sodan sol -> BP ko sudden fall). ")
             append("Strictly spellcheck every clinical/drug/anatomy word and acronym (neprotic -> nephrotic, intracocular -> intraocular, pelor -> pallor, carotid aortri -> carotid artery, Abogrofen -> Ibuprofen, BHD after murmur -> VHD, PSG and -> PSGN), and reassemble comma- or space-split drug names and Hindi-homophone splits (e.g. redni, solan + steroid -> Prednisolone, prima koi near G6PD/malaria -> Primaquine, crate bite -> krait bite, ankle closure glaucoma -> angle-closure glaucoma, digestive Gem -> digestive enzyme, Dantrolin -> Dantrolene, Rotavirin -> Drotaverine, isophagic gastro-diuretoscopy -> esophagogastroduodenoscopy, Pemetrexed disodium). ")
             if (isHinglish && englishPass.isNotBlank()) {
-                append("You are given TWO ASR passes of the SAME audio: [Hinglish Pass] captures natural Hindi phrasing, and [English/Medical Pass] captures exact English medical/drug terms. Fuse them into ONE clean natural Hinglish transcript—never duplicate sentences or output labels. ")
+                append("You are given TWO ASR passes of the SAME audio: [Hinglish Pass] captures natural Hindi phrasing, and [English/Medical Pass] captures exact English medical/drug/biostatistics terms. STRICT RULE: NEVER translate Hindi words from [Hinglish Pass] into English—keep every spoken Hindi word in natural Romanized Hinglish and use [English/Medical Pass] ONLY to repair English technical/medical spellings. Output ONE clean transcript with zero duplicated sentences or labels. ")
             }
             append("Use sentence context so normal English/Hindi words are never wrongly replaced. ")
             if (isHinglish) {
@@ -615,6 +615,10 @@ object CloudAsrClient {
         }
 
         var out = text.replace(Regex("\\s+([.,?!।])"), "$1")
+            .replace(Regex(",{2,}"), ",")
+            .replace(Regex("\\.,|,\\."), ".")
+            .replace(Regex("([?!])[.,]+"), "$1")
+            .replace(Regex("[.,]+([?!])"), "$1")
             .replace(Regex("[ \\t]{2,}"), " ")
             .let { if (it.all { ch -> ch == '\n' }) it else it.trim() }
         if (Prefs.isIndicScriptEngine(engine) && out.isNotEmpty() && out.last() !in listOf('।', '.', '?', '!')) {
