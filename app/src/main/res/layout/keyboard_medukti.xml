@@ -100,7 +100,7 @@
             android:layout_height="42dp"
             android:layout_marginHorizontal="5dp"
             android:layout_weight="1"
-            android:background="@drawable/bg_mic_pill_idle"
+            android:foreground="@drawable/bg_mic_pill_idle"
             android:gravity="center"
             android:orientation="horizontal">
 
@@ -110,13 +110,14 @@
                 android:layout_height="22dp"
                 android:contentDescription="Speak"
                 android:src="@android:drawable/ic_btn_speak_now"
-                android:tint="#2DD4BF" />
+                android:tint="#2DD4BF"
+                android:visibility="gone" />
 
             <com.medukti.keyboard.MicAnimView
                 android:id="@+id/micAnimView"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
-                android:visibility="gone" />
+                android:visibility="visible" />
         </LinearLayout>
 
         <TextView

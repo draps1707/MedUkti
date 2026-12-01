@@ -45,7 +45,8 @@ import java.util.concurrent.atomic.AtomicReference
 
 class MedUktiImeService : InputMethodService() {
 
-    private enum class MicUiState { IDLE, LISTENING, POLISHING }
+    private enum class MicUiState { IDLE, LISTENING, LISTENING_POLISHING, POLISHING }
+    private var cachedVibrator: Vibrator? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -91,19 +92,23 @@ class MedUktiImeService : InputMethodService() {
 
     private fun buzz(ms: Long = 16L) {
         try {
-            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                getSystemService(VibratorManager::class.java)?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                getSystemService(VIBRATOR_SERVICE) as? Vibrator
-            }
-            vibrator?.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+            cachedVibrator?.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
         } catch (_: Exception) {
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        cachedVibrator = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                getSystemService(VibratorManager::class.java)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(VIBRATOR_SERVICE) as? Vibrator
+            }
+        } catch (_: Exception) {
+            null
+        }
         ContextCompat.registerReceiver(this, screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
         serviceScope.launch(Dispatchers.IO) {
             MedicalNormalizer.init(this@MedUktiImeService)
@@ -281,7 +286,7 @@ class MedUktiImeService : InputMethodService() {
         pendingAutoListenJob?.cancel()
         pendingModeRestartRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingModeRestartRunnable = null
-        micAnimView?.setMode(MicAnimView.Mode.IDLE)
+        micAnimView?.setMode(MicAnimView.Mode.IDLE, immediate = true)
         if (isListening.get()) {
             stopContinuousDictation(userInitiated = false)
         }
@@ -300,35 +305,32 @@ class MedUktiImeService : InputMethodService() {
         styleModePill(btnModeHinglish, engine == AsrEngineType.HINGLISH)
         setMicUiState(
             when {
+                isListening.get() && pendingSegments.get() > 0 -> MicUiState.LISTENING_POLISHING
                 isListening.get() -> MicUiState.LISTENING
-                isProcessing -> MicUiState.POLISHING
+                isProcessing || pendingSegments.get() > 0 -> MicUiState.POLISHING
                 else -> MicUiState.IDLE
             }
         )
     }
 
     private fun setMicUiState(state: MicUiState) {
+        ivKeyboardMic?.visibility = View.GONE
+        micAnimView?.visibility = View.VISIBLE
         when (state) {
             MicUiState.IDLE -> {
                 micRingContainer?.keepScreenOn = false
-                micRingContainer?.setBackgroundResource(R.drawable.bg_mic_pill_idle)
                 micAnimView?.setMode(MicAnimView.Mode.IDLE)
-                micAnimView?.visibility = View.GONE
-                ivKeyboardMic?.visibility = View.VISIBLE
-                ivKeyboardMic?.setColorFilter(android.graphics.Color.parseColor("#2DD4BF"))
             }
             MicUiState.LISTENING -> {
                 micRingContainer?.keepScreenOn = true
-                micRingContainer?.setBackgroundResource(R.drawable.bg_mic_pill_active)
-                ivKeyboardMic?.visibility = View.GONE
-                micAnimView?.visibility = View.VISIBLE
                 micAnimView?.setMode(MicAnimView.Mode.LISTENING)
+            }
+            MicUiState.LISTENING_POLISHING -> {
+                micRingContainer?.keepScreenOn = true
+                micAnimView?.setMode(MicAnimView.Mode.LISTENING_POLISHING)
             }
             MicUiState.POLISHING -> {
                 micRingContainer?.keepScreenOn = false
-                micRingContainer?.setBackgroundResource(R.drawable.bg_mic_pill_polishing)
-                ivKeyboardMic?.visibility = View.GONE
-                micAnimView?.visibility = View.VISIBLE
                 micAnimView?.setMode(MicAnimView.Mode.POLISHING)
             }
         }
@@ -523,7 +525,11 @@ class MedUktiImeService : InputMethodService() {
         pendingSegments.set(0)
         vadConsumerJob = serviceScope.launch(Dispatchers.IO) {
             for ((seg, segEngine) in segmentChannel) {
-                mainHandler.post { setMicUiState(MicUiState.POLISHING) }
+                mainHandler.post {
+                    setMicUiState(
+                        if (isListening.get()) MicUiState.LISTENING_POLISHING else MicUiState.POLISHING
+                    )
+                }
                 try {
                     val cursorCtx = withContext(Dispatchers.Main) {
                         currentInputConnection?.getTextBeforeCursor(180, 0)?.toString()?.trim().orEmpty()
@@ -539,8 +545,10 @@ class MedUktiImeService : InputMethodService() {
                 } finally {
                     val rem = pendingSegments.decrementAndGet().coerceAtLeast(0)
                     mainHandler.post {
-                        if (rem == 0 && isListening.get()) {
-                            setMicUiState(MicUiState.LISTENING)
+                        if (isListening.get()) {
+                            setMicUiState(
+                                if (rem == 0) MicUiState.LISTENING else MicUiState.LISTENING_POLISHING
+                            )
                         }
                     }
                 }
@@ -614,25 +622,31 @@ class MedUktiImeService : InputMethodService() {
 
                 val shortBuf = ShortArray(frameSamples)
                 val floatBuf = FloatArray(frameSamples)
-                val speechBuf = ArrayList<Float>(sampleRate * 12)
-                val preRoll = ArrayDeque<FloatArray>(12)
+                val maxSegSamples = sampleRate * 25 // 25s uninterrupted speaking
+                val hangoverFrames = 38 // ~1.2s natural pause tolerance
+                val preRollSlots = 10
+                val speechBuf = FloatArray(maxSegSamples + frameSamples * (preRollSlots + 2))
+                var speechLen = 0
+                val preRollBuf = Array(preRollSlots) { FloatArray(frameSamples) }
+                val preRollLens = IntArray(preRollSlots)
+                var preRollHead = 0
+                var preRollCount = 0
                 var inSpeech = false
                 var consecSpeechFrames = 0
                 var activeSpeechFrames = 0
                 var silenceFrames = 0
-                val maxSegSamples = sampleRate * 25 // 25s uninterrupted speaking
-                val hangoverFrames = 38 // ~1.2s natural pause tolerance
 
                 pendingModeSwitchFrom.set(null)
                 while (isListening.get()) {
                     val switchedFrom = pendingModeSwitchFrom.getAndSet(null)
                     if (switchedFrom != null) {
-                        if (inSpeech && speechBuf.size >= 8000 && activeSpeechFrames >= 8) {
+                        if (inSpeech && speechLen >= 8000 && activeSpeechFrames >= 8) {
                             pendingSegments.incrementAndGet()
-                            segmentChannel.trySend(speechBuf.toFloatArray() to switchedFrom)
+                            segmentChannel.trySend(speechBuf.copyOf(speechLen) to switchedFrom)
                         }
-                        speechBuf.clear()
-                        preRoll.clear()
+                        speechLen = 0
+                        preRollHead = 0
+                        preRollCount = 0
                         inSpeech = false
                         consecSpeechFrames = 0
                         activeSpeechFrames = 0
@@ -659,10 +673,18 @@ class MedUktiImeService : InputMethodService() {
                     micAnimView?.updateAudioLevel(rms, isSpeechFrame)
 
                     if (!inSpeech) {
-                        val copy = FloatArray(read)
-                        System.arraycopy(floatBuf, 0, copy, 0, read)
-                        if (preRoll.size >= 10) preRoll.removeFirst()
-                        preRoll.addLast(copy)
+                        val slot = if (preRollCount < preRollSlots) {
+                            val idx = (preRollHead + preRollCount) % preRollSlots
+                            preRollCount++
+                            idx
+                        } else {
+                            val idx = preRollHead
+                            preRollHead = (preRollHead + 1) % preRollSlots
+                            idx
+                        }
+                        val n = read.coerceAtMost(frameSamples)
+                        System.arraycopy(floatBuf, 0, preRollBuf[slot], 0, n)
+                        preRollLens[slot] = n
                     }
 
                     if (isSpeechFrame) {
@@ -670,29 +692,43 @@ class MedUktiImeService : InputMethodService() {
                         if (inSpeech || consecSpeechFrames >= 2) activeSpeechFrames++
                         if (!inSpeech && consecSpeechFrames >= 2) {
                             inSpeech = true
-                            while (preRoll.isNotEmpty()) {
-                                val pf = preRoll.removeFirst()
-                                for (v in pf) speechBuf.add(v)
+                            for (k in 0 until preRollCount) {
+                                val slot = (preRollHead + k) % preRollSlots
+                                val n = preRollLens[slot].coerceAtMost(speechBuf.size - speechLen)
+                                if (n > 0) {
+                                    System.arraycopy(preRollBuf[slot], 0, speechBuf, speechLen, n)
+                                    speechLen += n
+                                }
                             }
+                            preRollHead = 0
+                            preRollCount = 0
                         } else if (inSpeech) {
-                            for (i in 0 until read) speechBuf.add(floatBuf[i])
+                            val n = read.coerceAtMost(speechBuf.size - speechLen)
+                            if (n > 0) {
+                                System.arraycopy(floatBuf, 0, speechBuf, speechLen, n)
+                                speechLen += n
+                            }
                         }
                         silenceFrames = 0
                     } else {
                         consecSpeechFrames = 0
                         if (inSpeech) {
                             silenceFrames++
-                            for (i in 0 until read) speechBuf.add(floatBuf[i])
+                            val n = read.coerceAtMost(speechBuf.size - speechLen)
+                            if (n > 0) {
+                                System.arraycopy(floatBuf, 0, speechBuf, speechLen, n)
+                                speechLen += n
+                            }
                         }
                     }
 
-                    val segDone = inSpeech && (silenceFrames >= hangoverFrames || speechBuf.size >= maxSegSamples)
+                    val segDone = inSpeech && (silenceFrames >= hangoverFrames || speechLen >= maxSegSamples)
                     if (segDone) {
-                        if (speechBuf.size >= 8000 && activeSpeechFrames >= 8) {
+                        if (speechLen >= 8000 && activeSpeechFrames >= 8) {
                             pendingSegments.incrementAndGet()
-                            segmentChannel.trySend(speechBuf.toFloatArray() to curEngine)
+                            segmentChannel.trySend(speechBuf.copyOf(speechLen) to curEngine)
                         }
-                        speechBuf.clear()
+                        speechLen = 0
                         inSpeech = false
                         activeSpeechFrames = 0
                         silenceFrames = 0
@@ -700,10 +736,10 @@ class MedUktiImeService : InputMethodService() {
                     }
                 }
 
-                if (inSpeech && speechBuf.size >= 8000 && activeSpeechFrames >= 8) {
+                if (inSpeech && speechLen >= 8000 && activeSpeechFrames >= 8) {
                     val flushEngine = pendingModeSwitchFrom.getAndSet(null) ?: activeResolvedEngine.get()
                     pendingSegments.incrementAndGet()
-                    segmentChannel.trySend(speechBuf.toFloatArray() to flushEngine)
+                    segmentChannel.trySend(speechBuf.copyOf(speechLen) to flushEngine)
                 }
             } catch (e: Exception) {
                 mainHandler.post {

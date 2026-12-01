@@ -11,8 +11,8 @@ android {
         applicationId = "com.medukti.keyboard"
         minSdk = 29
         targetSdk = 35
-        versionCode = 88
-        versionName = "9.0.10"
+        versionCode = 89
+        versionName = "9.0.11"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
