@@ -6,14 +6,15 @@ import org.json.JSONObject
 
 enum class AsrEngineType(val label: String, val badge: String) {
     ODIA("ଓ — Odia (ElevenLabs Scribe v2)", "ଓ"),
-    MEDICAL("🩺 — Medical / English (Groq Whisper + GPT-OSS)", "🩺"),
-    HINGLISH("हin — Hinglish + Medical (Groq Fast)", "हin"),
+    MEDICAL("🩺 — Medical / English (Groq + Deepgram Backup)", "🩺"),
+    HINGLISH("हin — Hinglish + Medical (Groq + Deepgram Backup)", "हin"),
 }
 
 object Prefs {
     private const val FILE = "medukti_prefs"
     private const val KEY_ENGINE = "asr_engine"
     private const val KEY_GROQ_KEY = "groq_api_key"
+    private const val KEY_DEEPGRAM_KEY = "deepgram_api_key"
     private const val KEY_ELEVENLABS_KEY = "elevenlabs_api_key"
     private const val KEY_AUTO_LISTEN = "auto_listen_ime"
     private const val KEY_PERSONAL_DICT = "personal_dictionary"
@@ -48,6 +49,15 @@ object Prefs {
             .apply()
     }
 
+    fun getDeepgramKey(ctx: Context): String =
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getString(KEY_DEEPGRAM_KEY, "") ?: ""
+
+    fun setDeepgramKey(ctx: Context, value: String) {
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+            .putString(KEY_DEEPGRAM_KEY, value.trim())
+            .apply()
+    }
+
     fun getElevenLabsKey(ctx: Context): String =
         ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getString(KEY_ELEVENLABS_KEY, "") ?: ""
 
@@ -60,6 +70,7 @@ object Prefs {
     fun exportAllBundle(ctx: Context): String {
         val obj = JSONObject()
         obj.put("groq", getGroqKey(ctx))
+        obj.put("deepgram", getDeepgramKey(ctx))
         obj.put("elevenlabs", getElevenLabsKey(ctx))
         obj.put("fixes", getPersonalDict(ctx))
         return obj.toString()
@@ -69,9 +80,11 @@ object Prefs {
         return try {
             val obj = JSONObject(rawJson.trim())
             val g = obj.optString("groq", "").trim()
+            val d = obj.optString("deepgram", "").trim()
             val e = obj.optString("elevenlabs", "").trim()
             val f = obj.optString("fixes", "").trim()
             if (g.isNotBlank()) setGroqKey(ctx, g)
+            if (d.isNotBlank()) setDeepgramKey(ctx, d)
             if (e.isNotBlank()) setElevenLabsKey(ctx, e)
             if (f.isNotBlank()) {
                 val merged = (getPersonalDict(ctx).lines() + f.lines())
@@ -81,7 +94,7 @@ object Prefs {
                     .joinToString("\n")
                 setPersonalDict(ctx, merged)
             }
-            g.isNotBlank() || e.isNotBlank() || f.isNotBlank()
+            g.isNotBlank() || d.isNotBlank() || e.isNotBlank() || f.isNotBlank()
         } catch (_: Exception) {
             false
         }

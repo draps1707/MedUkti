@@ -11,6 +11,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.Normalizer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.sqrt
@@ -22,10 +23,32 @@ object CloudAsrClient {
     private const val GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
     private const val GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
 
-    private const val PRIMARY_STT = "whisper-large-v3"
-    private const val FALLBACK_STT = "whisper-large-v3-turbo"
-    private const val PRIMARY_LLM = "openai/gpt-oss-120b"
-    private const val FALLBACK_LLM = "llama-3.3-70b-versatile"
+    private const val STT_V3 = "whisper-large-v3"
+    private const val STT_TURBO = "whisper-large-v3-turbo"
+
+    // 3 live free Groq LLM models (300 RPD combined after Dec 14, 2026)
+    private val GROQ_LLM_CHAIN = listOf(
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b"
+    )
+
+    // In-memory 429 cooldown map: modelId -> epochMs when cooldown expires
+    private val modelCooldownUntil = ConcurrentHashMap<String, Long>()
+
+    private fun isOnCooldown(modelId: String): Boolean {
+        val until = modelCooldownUntil[modelId] ?: return false
+        if (System.currentTimeMillis() >= until) {
+            modelCooldownUntil.remove(modelId)
+            return false
+        }
+        return true
+    }
+
+    private fun markRateLimited(modelId: String, retryAfterHeader: String?) {
+        val retrySec = retryAfterHeader?.trim()?.toLongOrNull()?.coerceIn(65L, 3600L) ?: 65L
+        modelCooldownUntil[modelId] = System.currentTimeMillis() + retrySec * 1000L
+    }
 
     private val EMOJI_MAP = linkedMapOf(
         "laughing emoji" to "😂",
@@ -90,7 +113,7 @@ object CloudAsrClient {
         var pos = samples.size - frame
         while (pos >= 4000) {
             if (computeRms(samples, pos, frame) >= 0.003f) {
-                lastActiveEnd = (pos + frame + 4000).coerceAtMost(samples.size) // keep ~0.25s natural tail
+                lastActiveEnd = (pos + frame + 4000).coerceAtMost(samples.size)
                 break
             }
             pos -= frame
@@ -101,7 +124,6 @@ object CloudAsrClient {
     private fun normalizeGain(rawSamples: FloatArray): FloatArray {
         val samples = trimTrailingSilence(rawSamples)
         if (samples.isEmpty()) return samples
-        // Measure active-speech RMS across 32ms frames so silence padding never dilutes soft speech
         val frame = 512
         val frameRms = ArrayList<Float>((samples.size / frame) + 1)
         var pos = 0
@@ -192,7 +214,23 @@ object CloudAsrClient {
             val code = conn.responseCode
             if (code in 200..299) "Groq: ✓ OK" else "Groq: HTTP $code"
         } catch (e: Exception) {
-            "Groq: ${e.message?.take(40) ?: "error"}"
+            "Groq: ${e.message?.take(36) ?: "error"}"
+        }
+    }
+
+    fun testDeepgramKey(apiKey: String): String {
+        if (apiKey.isBlank()) return "Deepgram: missing"
+        return try {
+            val conn = (URL("https://api.deepgram.com/v1/projects").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 6000
+                readTimeout = 6000
+                setRequestProperty("Authorization", "Token ${apiKey.trim()}")
+            }
+            val code = conn.responseCode
+            if (code in 200..299) "Deepgram: ✓ OK" else "Deepgram: HTTP $code"
+        } catch (e: Exception) {
+            "Deepgram: ${e.message?.take(36) ?: "error"}"
         }
     }
 
@@ -208,7 +246,7 @@ object CloudAsrClient {
             val code = conn.responseCode
             if (code in 200..299) "11Labs: ✓ OK" else "11Labs: HTTP $code"
         } catch (e: Exception) {
-            "11Labs: ${e.message?.take(40) ?: "error"}"
+            "11Labs: ${e.message?.take(36) ?: "error"}"
         }
     }
 
@@ -230,11 +268,44 @@ object CloudAsrClient {
         return combined.take(750)
     }
 
-    private fun callGroqWhisperOnce(ctx: Context, wavBytes: ByteArray, model: String, language: String?): Pair<Int, String> {
-        val apiKey = Prefs.getGroqKey(ctx)
-        if (apiKey.isBlank()) {
-            throw IllegalStateException("Add your free Groq API key in MedUkti")
+    private fun parseWhisperVerboseJson(body: String): String {
+        val root = JSONObject(body)
+        val segs = root.optJSONArray("segments")
+        if (segs != null && segs.length() > 0) {
+            val kept = ArrayList<String>(segs.length())
+            for (i in 0 until segs.length()) {
+                val seg = segs.optJSONObject(i) ?: continue
+                val noSpeech = seg.optDouble("no_speech_prob", 0.0)
+                val avgLogProb = seg.optDouble("avg_logprob", 0.0)
+                val segText = seg.optString("text", "").trim()
+                if (segText.isEmpty() || noSpeech > 0.65 || avgLogProb < -1.25) continue
+                val normCur = segText.lowercase().replace(Regex("[^a-z0-9\\u0900-\\u097F\\\\s]"), "").trim()
+                if (normCur.isEmpty()) continue
+                var isDup = false
+                for (kIdx in kept.indices) {
+                    val normPrev = kept[kIdx].lowercase().replace(Regex("[^a-z0-9\\u0900-\\u097F\\\\s]"), "").trim()
+                    if (normCur == normPrev || (normCur.length >= 16 && normPrev.contains(normCur))) {
+                        isDup = true
+                        break
+                    }
+                    if (kIdx == kept.lastIndex && normPrev.length >= 16 && normCur.contains(normPrev)) {
+                        kept[kIdx] = segText
+                        isDup = true
+                        break
+                    }
+                }
+                if (isDup) continue
+                kept.add(segText)
+            }
+            return kept.joinToString(" ").trim()
         }
+        return root.optString("text", "").trim()
+    }
+
+    private fun callGroqWhisperModel(ctx: Context, wavBytes: ByteArray, model: String, language: String?): String? {
+        val apiKey = Prefs.getGroqKey(ctx)
+        if (apiKey.isBlank() || isOnCooldown(model)) return null
+
         val boundary = "----MedUktiBoundary${System.currentTimeMillis()}"
         val conn = (URL(GROQ_WHISPER_URL).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -267,63 +338,96 @@ object CloudAsrClient {
         val code = conn.responseCode
         val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
             ?.bufferedReader()?.readText().orEmpty()
-        return code to body
+        if (code == 429) {
+            markRateLimited(model, conn.getHeaderField("Retry-After"))
+            return null
+        }
+        if (code !in 200..299) return null
+        return parseWhisperVerboseJson(body)
     }
 
-    private fun callGroqWhisper(ctx: Context, wavBytes: ByteArray, language: String?): String {
-        var (code, body) = callGroqWhisperOnce(ctx, wavBytes, PRIMARY_STT, language)
-        if (code == 429 || code in 500..599) {
-            val retry = callGroqWhisperOnce(ctx, wavBytes, FALLBACK_STT, language)
-            code = retry.first
-            body = retry.second
+    private fun callDeepgramStt(ctx: Context, wavBytes: ByteArray, isHinglish: Boolean): String? {
+        val apiKey = Prefs.getDeepgramKey(ctx)
+        if (apiKey.isBlank()) return null
+
+        val endpoint = if (isHinglish) {
+            "https://api.deepgram.com/v1/listen?model=nova-3&language=multi&smart_format=true&punctuate=true"
+        } else {
+            "https://api.deepgram.com/v1/listen?model=nova-3-medical&language=en&smart_format=true&punctuate=true"
         }
-        if (code !in 200..299) {
-            throw IllegalStateException("Groq STT error ($code): ${body.take(160)}")
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 8000
+            readTimeout = 20000
+            doOutput = true
+            setRequestProperty("Authorization", "Token $apiKey")
+            setRequestProperty("Content-Type", "audio/wav")
         }
+        conn.outputStream.use { it.write(wavBytes) }
+        val code = conn.responseCode
+        val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+            ?.bufferedReader()?.readText().orEmpty()
+        if (code !in 200..299) return null
         val root = JSONObject(body)
-        val segs = root.optJSONArray("segments")
-        if (segs != null && segs.length() > 0) {
-            val kept = ArrayList<String>(segs.length())
-            for (i in 0 until segs.length()) {
-                val seg = segs.optJSONObject(i) ?: continue
-                val noSpeech = seg.optDouble("no_speech_prob", 0.0)
-                val avgLogProb = seg.optDouble("avg_logprob", 0.0)
-                val segText = seg.optString("text", "").trim()
-                if (segText.isEmpty() || noSpeech > 0.65 || avgLogProb < -1.25) continue
-                val normCur = segText.lowercase().replace(Regex("[^a-z0-9\u0900-\u097F\\s]"), "").trim()
-                if (normCur.isEmpty()) continue
-                var isDup = false
-                for (kIdx in kept.indices) {
-                    val normPrev = kept[kIdx].lowercase().replace(Regex("[^a-z0-9\u0900-\u097F\\s]"), "").trim()
-                    if (normCur == normPrev || (normCur.length >= 16 && normPrev.contains(normCur))) {
-                        isDup = true
-                        break
-                    }
-                    if (kIdx == kept.lastIndex && normPrev.length >= 16 && normCur.contains(normPrev)) {
-                        kept[kIdx] = segText
-                        isDup = true
-                        break
-                    }
-                }
-                if (isDup) continue
-                kept.add(segText)
-            }
-            return kept.joinToString(" ").trim()
-        }
-        return root.optString("text", "").trim()
+        val channels = root.optJSONObject("results")?.optJSONArray("channels") ?: return ""
+        if (channels.length() == 0) return ""
+        val alts = channels.getJSONObject(0).optJSONArray("alternatives") ?: return ""
+        if (alts.length() == 0) return ""
+        return alts.getJSONObject(0).optString("transcript", "").trim()
     }
 
-    private fun callGroqChatOnce(apiKey: String, model: String, sysPrompt: String, rawText: String, reasoningEffort: String = "medium"): Pair<Int, String> {
+    private fun callElevenLabsStt(ctx: Context, wavBytes: ByteArray, languageCode: String?): String {
+        val apiKey = Prefs.getElevenLabsKey(ctx)
+        if (apiKey.isBlank()) {
+            throw IllegalStateException("Add your ElevenLabs API key in MedUkti")
+        }
+        val boundary = "----MedUkti11Labs${System.currentTimeMillis()}"
+        val url = URL("https://api.elevenlabs.io/v1/speech-to-text")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 10000
+            readTimeout = 20000
+            doOutput = true
+            setRequestProperty("xi-api-key", apiKey)
+            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+        }
+        DataOutputStream(conn.outputStream).use { out ->
+            fun writeField(name: String, value: String) {
+                out.writeBytes("--$boundary\r\n")
+                out.writeBytes("Content-Disposition: form-data; name=\"$name\"\r\n\r\n")
+                out.write(value.toByteArray(Charsets.UTF_8))
+                out.writeBytes("\r\n")
+            }
+            writeField("model_id", "scribe_v2")
+            if (languageCode != null) writeField("language_code", languageCode)
+            out.writeBytes("--$boundary\r\n")
+            out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n")
+            out.writeBytes("Content-Type: audio/wav\r\n\r\n")
+            out.write(wavBytes)
+            out.writeBytes("\r\n--$boundary--\r\n")
+        }
+        val code = conn.responseCode
+        val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+            ?.bufferedReader()?.readText().orEmpty()
+        if (code !in 200..299) {
+            throw IllegalStateException("ElevenLabs STT error ($code): ${body.take(160)}")
+        }
+        return JSONObject(body).optString("text", "").trim()
+    }
+
+    private fun callGroqChatOnce(apiKey: String, model: String, sysPrompt: String, userContent: String): Pair<Int, String> {
         val payload = JSONObject().apply {
             put("model", model)
             put("temperature", 0.0)
-            if (model.contains("gpt-oss", ignoreCase = true)) {
-                put("reasoning_effort", reasoningEffort)
+            if (model.contains("gpt-oss-120b", ignoreCase = true)) {
+                put("reasoning_effort", "medium")
+            } else if (model.contains("gpt-oss", ignoreCase = true)) {
+                put("reasoning_effort", "low")
             }
             put("max_tokens", 1536)
             put("messages", JSONArray().apply {
                 put(JSONObject().put("role", "system").put("content", sysPrompt))
-                put(JSONObject().put("role", "user").put("content", rawText))
+                put(JSONObject().put("role", "user").put("content", userContent))
             })
         }
         val conn = (URL(GROQ_CHAT_URL).openConnection() as HttpURLConnection).apply {
@@ -338,10 +442,13 @@ object CloudAsrClient {
         val code = conn.responseCode
         val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
             ?.bufferedReader()?.readText().orEmpty()
+        if (code == 429) {
+            markRateLimited(model, conn.getHeaderField("Retry-After"))
+        }
         return code to body
     }
 
-    private fun callGroqPolish(ctx: Context, rawText: String, cursorContext: String = "", isHinglish: Boolean = false, englishPass: String = ""): String {
+    private fun callGroqPolish(ctx: Context, rawText: String, isHinglish: Boolean = false, englishPass: String = ""): String {
         val apiKey = Prefs.getGroqKey(ctx)
         if (apiKey.isBlank() || rawText.isBlank()) return rawText
         val wordCount = rawText.trim().split(Regex("\\s+")).count { tok -> tok.any { it.isLetterOrDigit() } }
@@ -370,7 +477,6 @@ object CloudAsrClient {
                 append("The speaker is an Indian doctor dictating clinical notes in Indian-accented English with medical and drug terms. ")
             }
             append("If the input is unclear, return it unchanged—never ask for text or reply conversationally. Never output Devanagari, Korean, Japanese, or other foreign scripts. ")
-            // Preceding cursorContext intentionally omitted to prevent LLM echo/repetition loops.
             if (candidates.isNotEmpty()) {
                 append("Candidate Indian formulary/clinical terms that may match this audio: ${candidates.joinToString(", ")}. ")
             }
@@ -385,142 +491,102 @@ object CloudAsrClient {
         } else {
             rawText
         }
-        var (code, body) = callGroqChatOnce(apiKey, PRIMARY_LLM, sysPrompt, userContent, reasoningEffort = "medium")
-        if (code == 429 || code in 500..599) {
-            val retry = callGroqChatOnce(apiKey, FALLBACK_LLM, sysPrompt, userContent, reasoningEffort = "low")
-            code = retry.first
-            body = retry.second
-        }
-        if (code !in 200..299) return rawText
 
-        val choices = JSONObject(body).optJSONArray("choices") ?: return rawText
-        if (choices.length() == 0) return rawText
-        val content = choices.getJSONObject(0)
-            .optJSONObject("message")
-            ?.optString("content", "")
-            ?.trim()
-            .orEmpty()
-        if (content.isBlank()) return rawText
-        val low = content.lowercase()
-        if (low.startsWith("please provide") ||
-            low.startsWith("i'm sorry") ||
-            low.startsWith("i cannot") ||
-            low.startsWith("here is") ||
-            low.startsWith("sure,") ||
-            low.contains("transcription you would like") ||
-            content.length > rawText.length * 3 + 40
-        ) {
-            return rawText
-        }
-        return content
-    }
-
-    private fun callGroqPolishOdia(ctx: Context, rawOdia: String): String {
-        val apiKey = Prefs.getGroqKey(ctx)
-        if (apiKey.isBlank() || rawOdia.isBlank()) return rawOdia
-        val wordCount = rawOdia.trim().split(Regex("\\s+")).size
-        if (wordCount < 2) return rawOdia
-        val sysPrompt = buildString {
-            append("You are a gentle Odia (ଓଡ଼ିଆ) transcription polisher for an Indian doctor from Odisha. ")
-            append("KEEP the speaker's exact casual conversational Odisha Odia wording and Odia script untouched—NEVER translate Odia into English or formal textbook Odia. ")
-            append("ONLY fix missing '।' or '?' punctuation and fix spelling of any embedded English medical/drug terms (like Paracetamol, Ceftriaxone, ECG, investigation). ")
-            append("Output ONLY the polished transcript with zero commentary.")
-        }
-        return try {
-            var (code, body) = callGroqChatOnce(apiKey, PRIMARY_LLM, sysPrompt, rawOdia, reasoningEffort = "low")
-            if (code == 429 || code in 500..599) {
-                val retry = callGroqChatOnce(apiKey, FALLBACK_LLM, sysPrompt, rawOdia, reasoningEffort = "low")
-                code = retry.first
-                body = retry.second
-            }
-            if (code !in 200..299) return rawOdia
-            val choices = JSONObject(body).optJSONArray("choices") ?: return rawOdia
-            if (choices.length() == 0) return rawOdia
-            val content = choices.getJSONObject(0).optJSONObject("message")?.optString("content", "")?.trim().orEmpty()
-            if (content.isBlank() || content.length > rawOdia.length * 2 + 40) return rawOdia
-            val rawHasOdia = rawOdia.any { it in '\u0B00'..'\u0B7F' }
-            val outHasOdia = content.any { it in '\u0B00'..'\u0B7F' }
-            if (rawHasOdia && !outHasOdia) return rawOdia
-            content
-        } catch (_: Exception) {
-            rawOdia
-        }
-    }
-
-    private fun transcribeHinglishDualPass(ctx: Context, wavBytes: ByteArray, cursorContext: String): String {
-        var autoText = ""
-        var enText = ""
-        var autoErr: Exception? = null
-        val latch = CountDownLatch(2)
-
-        Thread {
+        for (model in GROQ_LLM_CHAIN) {
+            if (isOnCooldown(model)) continue
             try {
-                autoText = callGroqWhisper(ctx, wavBytes, language = "hi")
-            } catch (e: Exception) {
-                autoErr = e
-            } finally {
-                latch.countDown()
-            }
-        }.start()
-
-        Thread {
-            try {
-                enText = callGroqWhisper(ctx, wavBytes, language = "en")
+                val (code, body) = callGroqChatOnce(apiKey, model, sysPrompt, userContent)
+                if (code !in 200..299) continue
+                val choices = JSONObject(body).optJSONArray("choices") ?: continue
+                if (choices.length() == 0) continue
+                val content = choices.getJSONObject(0)
+                    .optJSONObject("message")
+                    ?.optString("content", "")
+                    ?.trim()
+                    .orEmpty()
+                if (content.isBlank()) continue
+                val low = content.lowercase()
+                if (low.startsWith("please provide") ||
+                    low.startsWith("i'm sorry") ||
+                    low.startsWith("i cannot") ||
+                    low.startsWith("here is") ||
+                    low.startsWith("sure,") ||
+                    low.contains("transcription you would like") ||
+                    content.length > rawText.length * 3 + 40
+                ) {
+                    return rawText
+                }
+                return content
             } catch (_: Exception) {
-                // English helper pass is optional; auto pass can still succeed
-            } finally {
-                latch.countDown()
+                continue
             }
-        }.start()
-
-        latch.await(12, TimeUnit.SECONDS)
-
-        if (autoText.isBlank() && enText.isBlank()) {
-            autoErr?.let { throw it }
-            return ""
         }
-        val primary = if (autoText.isNotBlank()) autoText else enText
-        val secondary = if (autoText.isNotBlank()) enText else ""
-        return callGroqPolish(ctx, primary, cursorContext, isHinglish = true, englishPass = secondary)
+        return rawText
     }
 
-    private fun callElevenLabsOdia(ctx: Context, wavBytes: ByteArray): String {
-        val apiKey = Prefs.getElevenLabsKey(ctx)
-        if (apiKey.isBlank()) {
-            throw IllegalStateException("Add your ElevenLabs API key in MedUkti")
-        }
-        val boundary = "----MedUkti11Labs${System.currentTimeMillis()}"
-        val url = URL("https://api.elevenlabs.io/v1/speech-to-text")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 10000
-            readTimeout = 20000
-            doOutput = true
-            setRequestProperty("xi-api-key", apiKey)
-            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-        }
-        DataOutputStream(conn.outputStream).use { out ->
-            fun writeField(name: String, value: String) {
-                out.writeBytes("--$boundary\r\n")
-                out.writeBytes("Content-Disposition: form-data; name=\"$name\"\r\n\r\n")
-                out.write(value.toByteArray(Charsets.UTF_8))
-                out.writeBytes("\r\n")
+    private fun transcribeMedicalCascade(ctx: Context, wavBytes: ByteArray): String {
+        val stt = callGroqWhisperModel(ctx, wavBytes, STT_V3, language = "en")
+            ?: callGroqWhisperModel(ctx, wavBytes, STT_TURBO, language = "en")
+            ?: callDeepgramStt(ctx, wavBytes, isHinglish = false)
+            ?: if (Prefs.getElevenLabsKey(ctx).isNotBlank()) callElevenLabsStt(ctx, wavBytes, languageCode = "en") else null
+            ?: throw IllegalStateException("Add Groq or Deepgram API key in MedUkti")
+        return if (stt.isNotBlank()) callGroqPolish(ctx, stt, isHinglish = false) else ""
+    }
+
+    private fun transcribeHinglishCascade(ctx: Context, wavBytes: ByteArray): String {
+        val hasGroq = Prefs.getGroqKey(ctx).isNotBlank()
+        // Split-bucket Dual-Pass: v3 (hi) + v3-turbo (en) doubles free Groq Hinglish capacity!
+        if (hasGroq && !isOnCooldown(STT_V3)) {
+            var hiText: String? = null
+            var enText: String? = null
+            val useTurboEn = !isOnCooldown(STT_TURBO)
+            val latch = CountDownLatch(if (useTurboEn) 2 else 1)
+
+            Thread {
+                try { hiText = callGroqWhisperModel(ctx, wavBytes, STT_V3, language = "hi") } catch (_: Exception) {} finally { latch.countDown() }
+            }.start()
+
+            if (useTurboEn) {
+                Thread {
+                    try { enText = callGroqWhisperModel(ctx, wavBytes, STT_TURBO, language = "en") } catch (_: Exception) {} finally { latch.countDown() }
+                }.start()
             }
-            writeField("model_id", "scribe_v2")
-            writeField("language_code", "or")
-            out.writeBytes("--$boundary\r\n")
-            out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n")
-            out.writeBytes("Content-Type: audio/wav\r\n\r\n")
-            out.write(wavBytes)
-            out.writeBytes("\r\n--$boundary--\r\n")
+
+            latch.await(12, TimeUnit.SECONDS)
+
+            val hi = hiText.orEmpty()
+            val en = enText.orEmpty()
+            if (hi.isNotBlank() || en.isNotBlank()) {
+                val primary = if (hi.isNotBlank()) hi else en
+                val secondary = if (hi.isNotBlank()) en else ""
+                return callGroqPolish(ctx, primary, isHinglish = true, englishPass = secondary)
+            }
         }
-        val code = conn.responseCode
-        val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-            ?.bufferedReader()?.readText().orEmpty()
-        if (code !in 200..299) {
-            throw IllegalStateException("ElevenLabs STT error ($code): ${body.take(160)}")
+
+        // Instant fallback on Groq 429/cooldown: Deepgram Nova-3 Multi (1 fast call) -> Groq turbo single-pass -> ElevenLabs
+        val fallbackStt = callDeepgramStt(ctx, wavBytes, isHinglish = true)
+            ?: callGroqWhisperModel(ctx, wavBytes, STT_TURBO, language = "hi")
+            ?: if (Prefs.getElevenLabsKey(ctx).isNotBlank()) callElevenLabsStt(ctx, wavBytes, languageCode = null) else null
+            ?: throw IllegalStateException("Groq busy — add Deepgram key in MedUkti for unlimited backup")
+
+        return if (fallbackStt.isNotBlank()) callGroqPolish(ctx, fallbackStt, isHinglish = true) else ""
+    }
+
+    private fun transcribeOdiaCascade(ctx: Context, wavBytes: ByteArray): String {
+        // ElevenLabs Scribe v2 primary; stop burning Groq LLM calls on Odia; fallback to Groq Whisper only if 11Labs fails
+        if (Prefs.getElevenLabsKey(ctx).isNotBlank()) {
+            try {
+                return callElevenLabsStt(ctx, wavBytes, languageCode = "or")
+            } catch (e: Exception) {
+                val backup = callGroqWhisperModel(ctx, wavBytes, STT_V3, language = null)
+                    ?: callGroqWhisperModel(ctx, wavBytes, STT_TURBO, language = null)
+                if (backup != null) return backup
+                throw e
+            }
         }
-        return JSONObject(body).optString("text", "").trim()
+        return callGroqWhisperModel(ctx, wavBytes, STT_V3, language = null)
+            ?: callGroqWhisperModel(ctx, wavBytes, STT_TURBO, language = null)
+            ?: throw IllegalStateException("Add your ElevenLabs API key in MedUkti")
     }
 
     private fun capitalizeSentences(input: String): String {
@@ -647,15 +713,9 @@ object CloudAsrClient {
             val wav = encodeWav16kMono(samples)
             val raw = runWithOneNetworkRetry {
                 when (engine) {
-                    AsrEngineType.MEDICAL -> {
-                        val stt = callGroqWhisper(ctx, wav, language = "en")
-                        if (stt.isNotBlank()) callGroqPolish(ctx, stt, cursorContext, isHinglish = false) else ""
-                    }
-                    AsrEngineType.HINGLISH -> transcribeHinglishDualPass(ctx, wav, cursorContext)
-                    AsrEngineType.ODIA -> {
-                        val rawOdia = callElevenLabsOdia(ctx, wav)
-                        if (rawOdia.isNotBlank()) callGroqPolishOdia(ctx, rawOdia) else ""
-                    }
+                    AsrEngineType.MEDICAL -> transcribeMedicalCascade(ctx, wav)
+                    AsrEngineType.HINGLISH -> transcribeHinglishCascade(ctx, wav)
+                    AsrEngineType.ODIA -> transcribeOdiaCascade(ctx, wav)
                 }
             }
             Result.success(postProcessTranscript(ctx, raw, engine))

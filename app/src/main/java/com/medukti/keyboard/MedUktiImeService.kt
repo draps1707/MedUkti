@@ -506,12 +506,19 @@ class MedUktiImeService : InputMethodService() {
             return
         }
         val selected = Prefs.getEngine(this)
-        if ((selected == AsrEngineType.MEDICAL || selected == AsrEngineType.HINGLISH) && Prefs.getGroqKey(this).isBlank()) {
-            Toast.makeText(this, "Add your free Groq API key in MedUkti", Toast.LENGTH_LONG).show()
+        if ((selected == AsrEngineType.MEDICAL || selected == AsrEngineType.HINGLISH) &&
+            Prefs.getGroqKey(this).isBlank() &&
+            Prefs.getDeepgramKey(this).isBlank() &&
+            Prefs.getElevenLabsKey(this).isBlank()
+        ) {
+            Toast.makeText(this, "Add your Groq or Deepgram API key in MedUkti", Toast.LENGTH_LONG).show()
             return
         }
-        if (selected == AsrEngineType.ODIA && Prefs.getElevenLabsKey(this).isBlank()) {
-            Toast.makeText(this, "Add your ElevenLabs API key in MedUkti", Toast.LENGTH_LONG).show()
+        if (selected == AsrEngineType.ODIA &&
+            Prefs.getElevenLabsKey(this).isBlank() &&
+            Prefs.getGroqKey(this).isBlank()
+        ) {
+            Toast.makeText(this, "Add your ElevenLabs or Groq API key in MedUkti", Toast.LENGTH_LONG).show()
             return
         }
 

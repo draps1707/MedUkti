@@ -33,6 +33,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvSetupBadge: TextView
     private lateinit var tvKeyHealthSummary: TextView
     private lateinit var etGroqKey: EditText
+    private lateinit var etDeepgramKey: EditText
     private lateinit var etElevenLabsKey: EditText
     private lateinit var tvKeyTestResult: TextView
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -64,6 +65,7 @@ class MainActivity : AppCompatActivity() {
         tvSetupBadge = findViewById(R.id.tvSetupBadge)
         tvKeyHealthSummary = findViewById(R.id.tvKeyHealthSummary)
         etGroqKey = findViewById(R.id.etGroqKey)
+        etDeepgramKey = findViewById(R.id.etDeepgramKey)
         etElevenLabsKey = findViewById(R.id.etElevenLabsKey)
         tvKeyTestResult = findViewById(R.id.tvKeyTestResult)
 
@@ -72,6 +74,7 @@ class MainActivity : AppCompatActivity() {
         val etTestSandbox = findViewById<EditText>(R.id.etTestSandbox)
 
         etGroqKey.setText(Prefs.getGroqKey(this))
+        etDeepgramKey.setText(Prefs.getDeepgramKey(this))
         etElevenLabsKey.setText(Prefs.getElevenLabsKey(this))
         etPersonalDict.setText(Prefs.getPersonalDict(this))
         switchAutoListen.isChecked = Prefs.isAutoListen(this)
@@ -87,19 +90,23 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<View>(R.id.btnGetGroqKey).setOnClickListener { openUrl("https://console.groq.com/keys") }
+        findViewById<View>(R.id.btnGetDeepgramKey).setOnClickListener { openUrl("https://console.deepgram.com/signup") }
         findViewById<View>(R.id.btnGetElevenLabsKey).setOnClickListener { openUrl("https://elevenlabs.io/app/settings/api-keys") }
         findViewById<View>(R.id.btnPasteGroqKey).setOnClickListener { pasteKeyGuarded(etGroqKey, "Groq") }
+        findViewById<View>(R.id.btnPasteDeepgramKey).setOnClickListener { pasteKeyGuarded(etDeepgramKey, "Deepgram") }
         findViewById<View>(R.id.btnPasteElevenLabsKey).setOnClickListener { pasteKeyGuarded(etElevenLabsKey, "ElevenLabs") }
 
         findViewById<View>(R.id.btnTestKeys).setOnClickListener {
             val gKey = etGroqKey.text.toString().trim()
+            val dKey = etDeepgramKey.text.toString().trim()
             val elKey = etElevenLabsKey.text.toString().trim()
             Prefs.setGroqKey(this, gKey)
+            Prefs.setDeepgramKey(this, dKey)
             Prefs.setElevenLabsKey(this, elKey)
             tvKeyTestResult.text = "Testing…"
             uiScope.launch {
                 val resStr = withContext(Dispatchers.IO) {
-                    "${CloudAsrClient.testGroqKey(gKey)}  |  ${CloudAsrClient.testElevenLabsKey(elKey)}"
+                    "${CloudAsrClient.testGroqKey(gKey)}  |  ${CloudAsrClient.testDeepgramKey(dKey)}  |  ${CloudAsrClient.testElevenLabsKey(elKey)}"
                 }
                 tvKeyTestResult.text = resStr
                 updateStatus()
@@ -108,6 +115,7 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<View>(R.id.btnBackupAll).setOnClickListener {
             Prefs.setGroqKey(this, etGroqKey.text.toString())
+            Prefs.setDeepgramKey(this, etDeepgramKey.text.toString())
             Prefs.setElevenLabsKey(this, etElevenLabsKey.text.toString())
             Prefs.setPersonalDict(this, etPersonalDict.text.toString())
             val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
@@ -120,6 +128,7 @@ class MainActivity : AppCompatActivity() {
             val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
             if (Prefs.importAllBundle(this, clipText)) {
                 etGroqKey.setText(Prefs.getGroqKey(this))
+                etDeepgramKey.setText(Prefs.getDeepgramKey(this))
                 etElevenLabsKey.setText(Prefs.getElevenLabsKey(this))
                 etPersonalDict.setText(Prefs.getPersonalDict(this))
                 updateStatus()
@@ -131,6 +140,7 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<View>(R.id.btnSaveStart).setOnClickListener {
             Prefs.setGroqKey(this, etGroqKey.text.toString())
+            Prefs.setDeepgramKey(this, etDeepgramKey.text.toString())
             Prefs.setElevenLabsKey(this, etElevenLabsKey.text.toString())
             Prefs.setAutoListen(this, switchAutoListen.isChecked)
             Prefs.setPersonalDict(this, etPersonalDict.text.toString())
@@ -201,9 +211,10 @@ class MainActivity : AppCompatActivity() {
         uiScope.launch {
             val imeOk = withContext(Dispatchers.IO) { isImeEnabled() }
             val gOk = Prefs.getGroqKey(this@MainActivity).isNotBlank()
+            val dOk = Prefs.getDeepgramKey(this@MainActivity).isNotBlank()
             val eOk = Prefs.getElevenLabsKey(this@MainActivity).isNotBlank()
-            tvKeyHealthSummary.text = "Groq ${if (gOk) "✓" else "—"}  •  11Labs ${if (eOk) "✓" else "—"}"
-            val keyOk = gOk || eOk
+            tvKeyHealthSummary.text = "Groq ${if (gOk) "✓" else "—"}  •  Deepgram ${if (dOk) "✓" else "—"}  •  11Labs ${if (eOk) "✓" else "—"}"
+            val keyOk = gOk || dOk || eOk
 
             when {
                 imeOk && micOk && keyOk -> {
