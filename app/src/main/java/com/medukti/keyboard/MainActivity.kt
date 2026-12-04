@@ -70,6 +70,7 @@ class MainActivity : AppCompatActivity() {
         tvKeyTestResult = findViewById(R.id.tvKeyTestResult)
 
         val switchAutoListen = findViewById<Switch>(R.id.switchAutoListen)
+        val switchUseBtMic = findViewById<Switch>(R.id.switchUseBtMic)
         val etPersonalDict = findViewById<EditText>(R.id.etPersonalDict)
         val etTestSandbox = findViewById<EditText>(R.id.etTestSandbox)
 
@@ -78,6 +79,8 @@ class MainActivity : AppCompatActivity() {
         etElevenLabsKey.setText(Prefs.getElevenLabsKey(this))
         etPersonalDict.setText(Prefs.getPersonalDict(this))
         switchAutoListen.isChecked = Prefs.isAutoListen(this)
+        switchUseBtMic.isChecked = Prefs.isUseBtMic(this)
+        switchUseBtMic.setOnCheckedChangeListener { _, checked -> Prefs.setUseBtMic(this, checked) }
 
         findViewById<View>(R.id.btnEnableKb).setOnClickListener {
             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
@@ -143,6 +146,7 @@ class MainActivity : AppCompatActivity() {
             Prefs.setDeepgramKey(this, etDeepgramKey.text.toString())
             Prefs.setElevenLabsKey(this, etElevenLabsKey.text.toString())
             Prefs.setAutoListen(this, switchAutoListen.isChecked)
+            Prefs.setUseBtMic(this, switchUseBtMic.isChecked)
             Prefs.setPersonalDict(this, etPersonalDict.text.toString())
             requestNeededPermissions()
             updateStatus()

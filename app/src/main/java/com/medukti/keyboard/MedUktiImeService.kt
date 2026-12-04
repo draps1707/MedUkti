@@ -525,7 +525,6 @@ class MedUktiImeService : InputMethodService() {
         activeResolvedEngine.set(selected)
         isListening.set(true)
         isProcessing = false
-        setMicUiState(MicUiState.LISTENING)
 
         val segmentChannel = Channel<Pair<FloatArray, AsrEngineType>>(Channel.UNLIMITED)
 
@@ -585,7 +584,8 @@ class MedUktiImeService : InputMethodService() {
             var btCommDeviceSet = false
             try {
                 var preferredBt: AudioDeviceInfo? = null
-                if (audioMgr != null) {
+                val useBtMic = Prefs.isUseBtMic(this@MedUktiImeService)
+                if (useBtMic && audioMgr != null) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         val hasBtMic = audioMgr.getDevices(AudioManager.GET_DEVICES_INPUTS).any {
                             it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
@@ -626,12 +626,19 @@ class MedUktiImeService : InputMethodService() {
                     recorder.preferredDevice = preferredBt
                 }
                 recorder.startRecording()
+                mainHandler.post {
+                    if (isListening.get()) {
+                        buzz(12L)
+                        setMicUiState(if (pendingSegments.get() > 0) MicUiState.LISTENING_POLISHING else MicUiState.LISTENING)
+                    }
+                }
 
                 val shortBuf = ShortArray(frameSamples)
                 val floatBuf = FloatArray(frameSamples)
+                val vadBuf = FloatArray(frameSamples)
                 val maxSegSamples = sampleRate * 25 // 25s uninterrupted speaking
                 val hangoverFrames = 38 // ~1.2s natural pause tolerance
-                val preRollSlots = 10
+                val preRollSlots = 15 // 480 ms pre-roll so first soft syllable is never clipped
                 val speechBuf = FloatArray(maxSegSamples + frameSamples * (preRollSlots + 2))
                 var speechLen = 0
                 val preRollBuf = Array(preRollSlots) { FloatArray(frameSamples) }
@@ -670,11 +677,21 @@ class MedUktiImeService : InputMethodService() {
                     }
                     val curEngine = activeResolvedEngine.get()
                     val rms = CloudAsrClient.computeRms(floatBuf, 0, read)
-                    val vadProb = if (sileroVad != null && read == frameSamples) sileroVad.predict(floatBuf) else 1.0f
+                    val vadProb = if (sileroVad != null && read == frameSamples) {
+                        if (rms in 0.0008f..0.015f) {
+                            val preGain = (0.030f / rms).coerceAtMost(4.0f)
+                            for (i in 0 until read) {
+                                vadBuf[i] = (floatBuf[i] * preGain).coerceIn(-0.98f, 0.98f)
+                            }
+                            sileroVad.predict(vadBuf)
+                        } else {
+                            sileroVad.predict(floatBuf)
+                        }
+                    } else 1.0f
                     val isSpeechFrame = if (sileroVad != null) {
-                        vadProb >= 0.45f && rms >= 0.004f
+                        vadProb >= 0.45f && rms >= 0.0012f
                     } else {
-                        rms >= 0.006f
+                        rms >= 0.002f
                     }
 
                     micAnimView?.updateAudioLevel(rms, isSpeechFrame)

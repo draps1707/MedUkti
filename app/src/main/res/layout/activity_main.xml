@@ -44,7 +44,7 @@
                         android:id="@+id/tvVersionSubtitle"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="v9.1.0 • Medical, Hinglish &amp; Odia"
+                        android:text="v9.1.1 • Medical, Hinglish &amp; Odia"
                         android:textColor="#9AA5B4"
                         android:textSize="12sp" />
                 </LinearLayout>
@@ -413,6 +413,15 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
                 android:text="Auto-listen when keyboard opens"
+                android:textColor="#E8EAED"
+                android:textSize="13sp" />
+
+            <Switch
+                android:id="@+id/switchUseBtMic"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Use Bluetooth headset mic (OFF = crisp phone mic)"
                 android:textColor="#E8EAED"
                 android:textSize="13sp" />
         </LinearLayout>

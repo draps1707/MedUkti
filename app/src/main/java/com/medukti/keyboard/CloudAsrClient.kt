@@ -112,7 +112,7 @@ object CloudAsrClient {
         var lastActiveEnd = samples.size
         var pos = samples.size - frame
         while (pos >= 4000) {
-            if (computeRms(samples, pos, frame) >= 0.003f) {
+            if (computeRms(samples, pos, frame) >= 0.001f) {
                 lastActiveEnd = (pos + frame + 4000).coerceAtMost(samples.size)
                 break
             }
@@ -121,9 +121,7 @@ object CloudAsrClient {
         return if (lastActiveEnd < samples.size) samples.copyOf(lastActiveEnd) else samples
     }
 
-    private fun normalizeGain(rawSamples: FloatArray): FloatArray {
-        val samples = trimTrailingSilence(rawSamples)
-        if (samples.isEmpty()) return samples
+    private fun measureActiveRms(samples: FloatArray): Float {
         val frame = 512
         val frameRms = ArrayList<Float>((samples.size / frame) + 1)
         var pos = 0
@@ -131,25 +129,50 @@ object CloudAsrClient {
             frameRms.add(computeRms(samples, pos, frame))
             pos += frame
         }
-        val activeRms = if (frameRms.isNotEmpty()) {
-            frameRms.sort()
-            val topStart = (frameRms.size * 7) / 10
-            var sum = 0f
-            var cnt = 0
-            for (i in topStart until frameRms.size) {
-                sum += frameRms[i]
-                cnt++
-            }
-            if (cnt > 0) sum / cnt else computeRms(samples)
-        } else {
-            computeRms(samples)
+        if (frameRms.isEmpty()) return computeRms(samples)
+        frameRms.sort()
+        val topStart = (frameRms.size * 7) / 10
+        var sum = 0f
+        var cnt = 0
+        for (i in topStart until frameRms.size) {
+            sum += frameRms[i]
+            cnt++
         }
-        if (activeRms < 0.0015f) return samples
-        val gain = if (activeRms < 0.10f) (0.10f / activeRms).coerceAtMost(8.0f) else 1.0f
-        if (gain <= 1.05f) return samples
-        val out = FloatArray(samples.size)
-        for (i in samples.indices) {
-            val v = samples[i] * gain
+        return if (cnt > 0) sum / cnt else computeRms(samples)
+    }
+
+    private fun normalizeGain(rawSamples: FloatArray): FloatArray {
+        val trimmed = trimTrailingSilence(rawSamples)
+        if (trimmed.isEmpty()) return trimmed
+        var activeRms = measureActiveRms(trimmed)
+        if (activeRms < 0.0008f) return trimmed
+
+        // Only apply 80 Hz DC/table-rumble filter on genuinely quiet/far-field chunks; close-up speech stays untouched
+        val src = if (activeRms < 0.030f) {
+            val filtered = FloatArray(trimmed.size)
+            var prevX = 0f
+            var prevY = 0f
+            val alpha = 0.968f
+            for (i in trimmed.indices) {
+                val x = trimmed[i]
+                val y = alpha * (prevY + x - prevX)
+                prevX = x
+                prevY = y
+                filtered[i] = y
+            }
+            activeRms = measureActiveRms(filtered)
+            if (activeRms < 0.0008f) return trimmed
+            filtered
+        } else {
+            trimmed
+        }
+
+        val maxGain = if (activeRms < 0.030f) 14.0f else 8.0f
+        val gain = if (activeRms < 0.10f) (0.10f / activeRms).coerceAtMost(maxGain) else 1.0f
+        if (gain <= 1.05f) return src
+        val out = FloatArray(src.size)
+        for (i in src.indices) {
+            val v = src[i] * gain
             out[i] = if (v > 0.85f || v < -0.85f) {
                 (tanh(v.toDouble()) * 0.96).toFloat()
             } else {
@@ -709,7 +732,7 @@ object CloudAsrClient {
 
     fun transcribeFinal(ctx: Context, engine: AsrEngineType, samples: FloatArray, cursorContext: String = ""): Result<String> {
         return try {
-            if (samples.size < 3200 || computeRms(samples) < 0.002f) return Result.success("")
+            if (samples.size < 3200 || computeRms(samples) < 0.0008f) return Result.success("")
             val wav = encodeWav16kMono(samples)
             val raw = runWithOneNetworkRetry {
                 when (engine) {
