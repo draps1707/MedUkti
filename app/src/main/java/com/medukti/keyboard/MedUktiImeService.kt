@@ -472,7 +472,7 @@ class MedUktiImeService : InputMethodService() {
         lastCommittedLen = 0
     }
 
-    private fun commitTranscript(text: String, replaceSelection: Boolean = false) {
+    private fun commitTranscript(text: String, replaceSelection: Boolean = false, replaceComposing: Boolean = false) {
         val isPureNewline = text == "\n" || text == "\n\n"
         val rawClean = if (isPureNewline) text else text.trim()
         if (rawClean.isEmpty()) return
@@ -485,7 +485,9 @@ class MedUktiImeService : InputMethodService() {
                 serviceScope.launch(Dispatchers.IO) { Prefs.appendHistory(this@MedUktiImeService, rawClean) }
                 return@post
             }
-            ic.finishComposingText()
+            if (!replaceComposing) {
+                ic.finishComposingText()
+            }
 
             if (replaceSelection) {
                 ic.commitText(rawClean, 1)
@@ -506,6 +508,11 @@ class MedUktiImeService : InputMethodService() {
                 return@post
             }
 
+            if (replaceComposing) {
+                // Clear interim composing span before reading cursor context so spacing/caps are exact and zero text is duplicated
+                ic.setComposingText("", 1)
+                ic.finishComposingText()
+            }
             val before = ic.getTextBeforeCursor(50, 0)?.toString() ?: ""
             val after = ic.getTextAfterCursor(1, 0)?.toString() ?: ""
             val trimmedBefore = before.trimEnd()
@@ -676,16 +683,19 @@ class MedUktiImeService : InputMethodService() {
                     onFinal = { rawFinal ->
                         val cleaned = CloudAsrClient.postProcessTranscript(this@MedUktiImeService, rawFinal, engine)
                         if (cleaned.isNotEmpty()) {
-                            commitTranscript(cleaned)
+                            commitTranscript(cleaned, replaceComposing = true)
                         } else {
-                            mainHandler.post { currentInputConnection?.finishComposingText() }
+                            mainHandler.post {
+                                currentInputConnection?.setComposingText("", 1)
+                                currentInputConnection?.finishComposingText()
+                            }
                         }
                     },
                     onError = { errMsg ->
                         streamingActive = false
                         mainHandler.post {
                             currentInputConnection?.finishComposingText()
-                            Toast.makeText(this@MedUktiImeService, "Live Stream: $errMsg (using batch)", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this@MedUktiImeService, "Live Stream: $errMsg (switched to batch)", Toast.LENGTH_SHORT).show()
                         }
                     }
                 )
@@ -797,8 +807,16 @@ class MedUktiImeService : InputMethodService() {
                     val rms = CloudAsrClient.computeRms(floatBuf, 0, read)
 
                     if (streamingActive) {
-                        micAnimView?.updateAudioLevel(rms, rms >= 0.002f)
-                        streamClient?.sendPcm16(floatBuf, read)
+                        micAnimView?.updateAudioLevel(rms, rms >= 0.0015f)
+                        if (rms in 0.0012f..0.025f) {
+                            val g = (0.060f / rms).coerceAtMost(5.0f)
+                            for (i in 0 until read) {
+                                vadBuf[i] = (floatBuf[i] * g).coerceIn(-0.96f, 0.96f)
+                            }
+                            streamClient?.sendPcm16(vadBuf, read)
+                        } else {
+                            streamClient?.sendPcm16(floatBuf, read)
+                        }
                         continue
                     }
 

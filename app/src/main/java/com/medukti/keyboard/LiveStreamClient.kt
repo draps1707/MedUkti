@@ -6,7 +6,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -91,7 +91,7 @@ class LiveStreamClient(
             bytes[j++] = (v and 0xFF).toByte()
             bytes[j++] = ((v shr 8) and 0xFF).toByte()
         }
-        ws.send(ByteString.of(bytes, 0, bytes.size))
+        ws.send(bytes.toByteString(0, bytes.size))
     }
 
     fun finishAndClose() {

@@ -305,11 +305,11 @@ object CloudAsrClient {
                 val avgLogProb = seg.optDouble("avg_logprob", 0.0)
                 val segText = seg.optString("text", "").trim()
                 if (segText.isEmpty() || noSpeech > 0.65 || avgLogProb < -1.25) continue
-                val normCur = segText.lowercase().replace(Regex("[^a-z0-9\\u0900-\\u097F\\\\s]"), "").trim()
+                val normCur = segText.lowercase().replace(Regex("[^a-z0-9\\u0900-\\u097F\\s]"), "").trim()
                 if (normCur.isEmpty()) continue
                 var isDup = false
                 for (kIdx in kept.indices) {
-                    val normPrev = kept[kIdx].lowercase().replace(Regex("[^a-z0-9\\u0900-\\u097F\\\\s]"), "").trim()
+                    val normPrev = kept[kIdx].lowercase().replace(Regex("[^a-z0-9\\u0900-\\u097F\\s]"), "").trim()
                     if (normCur == normPrev || (normCur.length >= 16 && normPrev.contains(normCur))) {
                         isDup = true
                         break
@@ -767,10 +767,16 @@ object CloudAsrClient {
         text = MedicalNormalizer.normalize(ctx, text, engine)
 
         if (!Prefs.isIndicScriptEngine(engine)) {
-            text = text.replace(Regex("[^\\u0000-\\u024F\\s.,?!:;/'\"()\\-+%°|]+"), " ")
+            val latinOnly = text.replace(Regex("[^\\u0000-\\u024F\\s.,?!:;/'\"()\\-+%°|]+"), " ")
                 .replace(Regex("[ \t]{2,}"), " ").trim()
-            if (text.isEmpty()) return ""
-            text = capitalizeSentences(text)
+            if (latinOnly.isEmpty()) {
+                // If all 3 Groq LLMs were exhausted on Hinglish and Whisper returned Devanagari, preserve it instead of returning blank
+                if (engine == AsrEngineType.HINGLISH && text.any { it in '\u0900'..'\u097F' }) {
+                    return Normalizer.normalize(text.trim(), Normalizer.Form.NFC)
+                }
+                return ""
+            }
+            text = capitalizeSentences(latinOnly)
         }
 
         val dictRaw = Prefs.getPersonalDict(ctx)

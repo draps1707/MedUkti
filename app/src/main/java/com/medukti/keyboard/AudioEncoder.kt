@@ -120,7 +120,8 @@ object AudioEncoder {
             var outputDone = false
             var samplesSubmitted = 0L
 
-            while (!outputDone) {
+            val deadlineMs = System.currentTimeMillis() + 3000L
+            while (!outputDone && System.currentTimeMillis() < deadlineMs) {
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(10000L)
                     if (inIdx >= 0) {
@@ -175,7 +176,7 @@ object AudioEncoder {
             codec.stop()
             codec.release()
             codec = null
-            return tmpFile.readBytes()
+            return if (outputDone) tmpFile.readBytes() else null
         } finally {
             try { if (muxerStarted) muxer?.stop() } catch (_: Exception) {}
             try { muxer?.release() } catch (_: Exception) {}
