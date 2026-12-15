@@ -516,9 +516,10 @@ class MedUktiImeService : InputMethodService() {
         }
         if (selected == AsrEngineType.ODIA &&
             Prefs.getElevenLabsKey(this).isBlank() &&
+            Prefs.getDeepgramKey(this).isBlank() &&
             Prefs.getGroqKey(this).isBlank()
         ) {
-            Toast.makeText(this, "Add your ElevenLabs or Groq API key in MedUkti", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Add your ElevenLabs or Deepgram API key in MedUkti", Toast.LENGTH_LONG).show()
             return
         }
 

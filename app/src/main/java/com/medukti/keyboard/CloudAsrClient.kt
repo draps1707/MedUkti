@@ -10,10 +10,9 @@ import java.io.DataOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.text.Normalizer
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import kotlin.math.sqrt
 import kotlin.math.tanh
 
@@ -26,6 +25,9 @@ object CloudAsrClient {
     private const val STT_V3 = "whisper-large-v3"
     private const val STT_TURBO = "whisper-large-v3-turbo"
 
+    private const val ELEVENLABS_SCRIBE_V3 = "scribe_v3"
+    private const val ELEVENLABS_SCRIBE_MEDICAL = "scribe_v2_medical"
+
     // 3 live free Groq LLM models (300 RPD combined after Dec 14, 2026)
     private val GROQ_LLM_CHAIN = listOf(
         "openai/gpt-oss-120b",
@@ -33,7 +35,7 @@ object CloudAsrClient {
         "qwen/qwen3.8-27b"
     )
 
-    // In-memory 429 cooldown map: modelId -> epochMs when cooldown expires
+    // In-memory rate-limit cooldown map: modelId -> epochMs when cooldown expires
     private val modelCooldownUntil = ConcurrentHashMap<String, Long>()
 
     private fun isOnCooldown(modelId: String): Boolean {
@@ -48,6 +50,37 @@ object CloudAsrClient {
     private fun markRateLimited(modelId: String, retryAfterHeader: String?) {
         val retrySec = retryAfterHeader?.trim()?.toLongOrNull()?.coerceIn(65L, 3600L) ?: 65L
         modelCooldownUntil[modelId] = System.currentTimeMillis() + retrySec * 1000L
+    }
+
+    private fun parseDurationSeconds(raw: String?): Long? {
+        if (raw.isNullOrBlank()) return null
+        val s = raw.trim().lowercase()
+        s.toLongOrNull()?.let { return it }
+        var total = 0L
+        var matched = false
+        Regex("""(\d+(?:\.\d+)?)(h|m|s)""").findAll(s).forEach { m ->
+            val v = m.groupValues[1].toDoubleOrNull() ?: return@forEach
+            matched = true
+            total += when (m.groupValues[2]) {
+                "h" -> (v * 3600.0).toLong()
+                "m" -> (v * 60.0).toLong()
+                else -> v.toLong()
+            }
+        }
+        return if (matched) total else null
+    }
+
+    /**
+     * Proactively marks a Groq model on cooldown when the server reports 0 remaining requests,
+     * avoiding a wasted 429 roundtrip on the next dictation.
+     */
+    private fun updateProactiveCooldown(modelId: String, conn: HttpURLConnection) {
+        val remReq = conn.getHeaderField("x-ratelimit-remaining-requests")?.trim()?.toLongOrNull()
+        if (remReq != null && remReq <= 0L) {
+            val resetSec = parseDurationSeconds(conn.getHeaderField("x-ratelimit-reset-requests"))
+                ?.coerceIn(65L, 3600L) ?: 300L
+            modelCooldownUntil[modelId] = System.currentTimeMillis() + resetSec * 1000L
+        }
     }
 
     private val EMOJI_MAP = linkedMapOf(
@@ -68,6 +101,14 @@ object CloudAsrClient {
 
     private val NON_SENTENCE_ABBREVS = setOf(
         "tab", "cap", "inj", "syp", "susp", "oint", "dr", "mr", "mrs", "ms", "st", "no", "vs", "fig", "dept", "pt", "approx"
+    )
+
+    private val CORE_DEEPGRAM_KEYTERMS = listOf(
+        "Ceftriaxone", "Levocetirizine", "Ivermectin", "Permethrin", "Piperacillin",
+        "Tazobactam", "Augmentin", "Azithromycin", "Empagliflozin", "Dapagliflozin",
+        "Sitagliptin", "Semaglutide", "Apixaban", "Sacubitril", "Metformin",
+        "Paracetamol", "Prednisolone", "Primaquine", "Drotaverine", "Norwegian scabies",
+        "Circle of Hebra", "SpO2", "CVA", "COPD", "CKD"
     )
 
     private val WHISPER_HALLUCINATIONS = listOf(
@@ -273,22 +314,28 @@ object CloudAsrClient {
         }
     }
 
-    private fun buildWhisperPrompt(ctx: Context, isHinglish: Boolean = false): String {
-        val universalTerms = if (isHinglish) {
-            "Sir, patient ko bukhar, khujli, sujan, saans phoolna, pet dard hai. Budhe mareez ka history of CVA, diabetes, COPD, CKD, cirrhosis, scabies, Norwegian scabies, crusted scabies, Circle of Hebra. Tab., Inj., Cap., SpO2, BP, Ceftriaxone, Levocetirizine, Ivermectin, Permethrin, Metformin, Dapagliflozin, Sitagliptin, Semaglutide, Paracetamol."
-        } else {
-            "Tab., Inj., Cap., SpO2, BP, CVA, COPD, CKD, Dyspnoea, Oedema, Scabies, Norwegian scabies, Crusted scabies, Circle of Hebra, Ceftriaxone, Levocetirizine, Ivermectin, Permethrin, Piperacillin, Tazobactam, Augmentin, Azithromycin, Empagliflozin, Dapagliflozin, Sitagliptin, Semaglutide, Apixaban, Sacubitril/valsartan, Metformin, Paracetamol."
-        }
+    private fun extractPersonalTerms(ctx: Context, limit: Int): List<String> {
         val personal = Prefs.getPersonalDict(ctx)
-        val customTerms = if (personal.isBlank()) emptyList() else personal.lines()
+        if (personal.isBlank()) return emptyList()
+        return personal.lines()
             .mapNotNull { line ->
                 val idx = line.indexOf('=')
-                if (idx > 0) line.substring(idx + 1).trim().takeIf { it.isNotEmpty() } else null
+                if (idx > 0) line.substring(idx + 1).trim().takeIf { it.isNotEmpty() && it.length <= 40 } else null
             }
             .distinct()
-            .take(20)
-        val combined = if (customTerms.isEmpty()) universalTerms else "${customTerms.joinToString(", ")}. $universalTerms"
-        return combined.take(750)
+            .take(limit)
+    }
+
+    private fun buildWhisperPrompt(ctx: Context, isHinglish: Boolean = false): String {
+        val customTerms = extractPersonalTerms(ctx, if (isHinglish) 10 else 20)
+        return if (isHinglish) {
+            // Keep Hinglish prompt genuinely Hindi-first so Whisper never drifts into translating Hindi to English
+            val base = "Haan theek hai, main abhi ward round ke baad baat karta hoon. Patient ko bukhar, khujli, sujan, saans phoolna, pet dard aur kamzori hai. Budhe mareez ko CVA, diabetes, COPD, CKD ya scabies ki history hai. Tab., Inj., Cap., SpO2, BP, Ceftriaxone, Levocetirizine, Ivermectin, Permethrin, Metformin, Paracetamol."
+            if (customTerms.isEmpty()) base else "$base ${customTerms.joinToString(", ")}."
+        } else {
+            val base = "Tab., Inj., Cap., SpO2, BP, CVA, COPD, CKD, Dyspnoea, Oedema, Scabies, Norwegian scabies, Crusted scabies, Circle of Hebra, Ceftriaxone, Levocetirizine, Ivermectin, Permethrin, Piperacillin, Tazobactam, Augmentin, Azithromycin, Empagliflozin, Dapagliflozin, Sitagliptin, Semaglutide, Apixaban, Sacubitril/valsartan, Metformin, Paracetamol."
+            if (customTerms.isEmpty()) base else "${customTerms.joinToString(", ")}. $base"
+        }.take(750)
     }
 
     private fun parseWhisperVerboseJson(body: String): String {
@@ -366,18 +413,29 @@ object CloudAsrClient {
             return null
         }
         if (code !in 200..299) return null
+        updateProactiveCooldown(model, conn)
         return parseWhisperVerboseJson(body)
     }
 
-    private fun callDeepgramStt(ctx: Context, wavBytes: ByteArray, isHinglish: Boolean): String? {
-        val apiKey = Prefs.getDeepgramKey(ctx)
-        if (apiKey.isBlank()) return null
-
-        val endpoint = if (isHinglish) {
-            "https://api.deepgram.com/v1/listen?model=nova-3&language=multi&smart_format=true&punctuate=true"
-        } else {
-            "https://api.deepgram.com/v1/listen?model=nova-3-medical&language=en&smart_format=true&punctuate=true"
+    private fun buildDeepgramKeytermQuery(ctx: Context): String {
+        val merged = LinkedHashSet<String>()
+        extractPersonalTerms(ctx, 15).forEach { term ->
+            val clean = term.replace(Regex("[^A-Za-z0-9\\s\\-/]"), "").trim()
+            if (clean.length in 2..32) merged.add(clean)
         }
+        for (t in CORE_DEEPGRAM_KEYTERMS) {
+            if (merged.size >= 30) break
+            merged.add(t)
+        }
+        if (merged.isEmpty()) return ""
+        val sb = StringBuilder()
+        for (term in merged) {
+            sb.append("&keyterm=").append(URLEncoder.encode(term, "UTF-8").replace("+", "%20"))
+        }
+        return sb.toString()
+    }
+
+    private fun executeDeepgramRequest(apiKey: String, endpoint: String, wavBytes: ByteArray): Pair<Int, String> {
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 8000
@@ -390,6 +448,26 @@ object CloudAsrClient {
         val code = conn.responseCode
         val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
             ?.bufferedReader()?.readText().orEmpty()
+        return code to body
+    }
+
+    private fun callDeepgramStt(ctx: Context, wavBytes: ByteArray, engine: AsrEngineType): String? {
+        val apiKey = Prefs.getDeepgramKey(ctx)
+        if (apiKey.isBlank()) return null
+
+        val baseEndpoint = when (engine) {
+            AsrEngineType.MEDICAL -> "https://api.deepgram.com/v1/listen?model=nova-3-medical&language=en-IN&smart_format=true&punctuate=true"
+            AsrEngineType.HINGLISH -> "https://api.deepgram.com/v1/listen?model=nova-3-medical&language=multi&smart_format=true&punctuate=true"
+            AsrEngineType.ODIA -> "https://api.deepgram.com/v1/listen?model=nova-3&language=or&smart_format=true&punctuate=true"
+        }
+        val keytermQuery = if (engine != AsrEngineType.ODIA) buildDeepgramKeytermQuery(ctx) else ""
+        var (code, body) = executeDeepgramRequest(apiKey, baseEndpoint + keytermQuery, wavBytes)
+        // Safety fallback if any custom keyterm causes HTTP 400
+        if (code == 400 && keytermQuery.isNotEmpty()) {
+            val retry = executeDeepgramRequest(apiKey, baseEndpoint, wavBytes)
+            code = retry.first
+            body = retry.second
+        }
         if (code !in 200..299) return null
         val root = JSONObject(body)
         val channels = root.optJSONObject("results")?.optJSONArray("channels") ?: return ""
@@ -399,11 +477,13 @@ object CloudAsrClient {
         return alts.getJSONObject(0).optString("transcript", "").trim()
     }
 
-    private fun callElevenLabsStt(ctx: Context, wavBytes: ByteArray, languageCode: String?): String {
-        val apiKey = Prefs.getElevenLabsKey(ctx)
-        if (apiKey.isBlank()) {
-            throw IllegalStateException("Add your ElevenLabs API key in MedUkti")
-        }
+    private fun executeElevenLabsRequest(
+        apiKey: String,
+        wavBytes: ByteArray,
+        modelId: String,
+        languageCode: String?,
+        secondaryLanguageCodes: List<String>
+    ): Pair<Int, String> {
         val boundary = "----MedUkti11Labs${System.currentTimeMillis()}"
         val url = URL("https://api.elevenlabs.io/v1/speech-to-text")
         val conn = (url.openConnection() as HttpURLConnection).apply {
@@ -421,8 +501,14 @@ object CloudAsrClient {
                 out.write(value.toByteArray(Charsets.UTF_8))
                 out.writeBytes("\r\n")
             }
-            writeField("model_id", "scribe_v2")
+            writeField("model_id", modelId)
+            writeField("tag_audio_events", "false")
             if (languageCode != null) writeField("language_code", languageCode)
+            if (modelId == ELEVENLABS_SCRIBE_V3) {
+                for (sec in secondaryLanguageCodes) {
+                    writeField("secondary_language_codes", sec)
+                }
+            }
             out.writeBytes("--$boundary\r\n")
             out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n")
             out.writeBytes("Content-Type: audio/wav\r\n\r\n")
@@ -432,6 +518,27 @@ object CloudAsrClient {
         val code = conn.responseCode
         val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
             ?.bufferedReader()?.readText().orEmpty()
+        return code to body
+    }
+
+    private fun callElevenLabsStt(
+        ctx: Context,
+        wavBytes: ByteArray,
+        modelId: String,
+        languageCode: String?,
+        secondaryLanguageCodes: List<String> = emptyList()
+    ): String {
+        val apiKey = Prefs.getElevenLabsKey(ctx)
+        if (apiKey.isBlank()) {
+            throw IllegalStateException("Add your ElevenLabs API key in MedUkti")
+        }
+        var (code, body) = executeElevenLabsRequest(apiKey, wavBytes, modelId, languageCode, secondaryLanguageCodes)
+        // Safety fallback if secondary_language_codes formatting ever returns 422
+        if (code == 422 && secondaryLanguageCodes.isNotEmpty()) {
+            val retry = executeElevenLabsRequest(apiKey, wavBytes, modelId, languageCode, emptyList())
+            code = retry.first
+            body = retry.second
+        }
         if (code !in 200..299) {
             throw IllegalStateException("ElevenLabs STT error ($code): ${body.take(160)}")
         }
@@ -467,21 +574,28 @@ object CloudAsrClient {
             ?.bufferedReader()?.readText().orEmpty()
         if (code == 429) {
             markRateLimited(model, conn.getHeaderField("Retry-After"))
+        } else if (code in 200..299) {
+            updateProactiveCooldown(model, conn)
         }
         return code to body
     }
 
-    private fun callGroqPolish(ctx: Context, rawText: String, isHinglish: Boolean = false, englishPass: String = ""): String {
+    private fun callGroqPolish(ctx: Context, rawText: String, isHinglish: Boolean = false): String {
         val apiKey = Prefs.getGroqKey(ctx)
         if (apiKey.isBlank() || rawText.isBlank()) return rawText
         val wordCount = rawText.trim().split(Regex("\\s+")).count { tok -> tok.any { it.isLetterOrDigit() } }
         if (wordCount < 2 && !isHinglish) return rawText
 
         val personal = Prefs.getPersonalDict(ctx).trim()
-        val combinedForHints = if (englishPass.isNotBlank()) "$rawText $englishPass" else rawText
-        val candidates = MedicalNormalizer.findCandidateHints(ctx, combinedForHints)
+        val candidates = MedicalNormalizer.findCandidateHints(ctx, rawText)
         val sysPrompt = buildString {
-            append("You are an ultra-fast medical & Hinglish transcription polisher for an Indian doctor. ")
+            if (isHinglish) {
+                append("STRICT RULE #1: NEVER translate Hindi words into English. ")
+                append("Your ONLY job for Hindi speech is to transliterate Devanagari/Hindi script into natural Romanized Hinglish while preserving EVERY Hindi word as Hindi in Latin letters (Example: 'मैं अभी घर जा रहा हूँ, patient को Ceftriaxone दे देना' -> 'Main abhi ghar ja raha hoon, patient ko Ceftriaxone de dena.'). ")
+                append("Keep English/medical/drug terms in crisp English. ")
+            } else {
+                append("You are an ultra-fast medical transcription polisher for an Indian doctor dictating clinical notes in Indian-accented English with medical and drug terms. ")
+            }
             append("Fix punctuation, capitalization, and spelling while keeping spoken 'um' and 'uh' fillers as-is. ")
             append("Always end complete sentences with a period '.' or question mark '?'. Only omit a trailing period if the speaker stopped mid-clause before a preposition or verb (like 'planning to give him' or 'started on'), and use commas between drug/item lists instead of periods. ")
             append("Fix Indian-English clinical history slips (such as 'apparently already' -> 'apparently alright'). ")
@@ -490,15 +604,7 @@ object CloudAsrClient {
             append("oseltamibhir -> Oseltamivir, carbimajol -> Carbimazole, epixabin -> Apixaban, pexofenadine -> Fexofenadine, Ciproheptadine -> Cyproheptadine, libocytogen -> Levocetirizine, acyclovia -> Acyclovir, Sacubitril ablastin -> Sacubitril/valsartan, ")
             append("and OPD Hinglish history words (e.g. Buddha Moses -> budhe mareez, kaha kho ja raha hai -> kahaan khujli ho raha hai, sahiyad -> shayad, ansar -> answer, BP ko sodan sol -> BP ko sudden fall). ")
             append("Strictly spellcheck every clinical/drug/anatomy word and acronym (neprotic -> nephrotic, intracocular -> intraocular, pelor -> pallor, carotid aortri -> carotid artery, Abogrofen -> Ibuprofen, BHD after murmur -> VHD, PSG and -> PSGN), and reassemble comma- or space-split drug names and Hindi-homophone splits (e.g. redni, solan + steroid -> Prednisolone, prima koi near G6PD/malaria -> Primaquine, crate bite -> krait bite, ankle closure glaucoma -> angle-closure glaucoma, digestive Gem -> digestive enzyme, Dantrolin -> Dantrolene, Rotavirin -> Drotaverine, isophagic gastro-diuretoscopy -> esophagogastroduodenoscopy, Pemetrexed disodium). ")
-            if (isHinglish && englishPass.isNotBlank()) {
-                append("You are given TWO ASR passes of the SAME audio: [Hinglish Pass] captures natural Hindi phrasing, and [English/Medical Pass] captures exact English medical/drug/biostatistics terms. STRICT RULE: NEVER translate Hindi words from [Hinglish Pass] into English—keep every spoken Hindi word in natural Romanized Hinglish and use [English/Medical Pass] ONLY to repair English technical/medical spellings. Output ONE clean transcript with zero duplicated sentences or labels. ")
-            }
             append("Use sentence context so normal English/Hindi words are never wrongly replaced. ")
-            if (isHinglish) {
-                append("The speaker is speaking natural Hinglish (mixed Hindi and English) with medical terms. Convert any Devanagari/Hindi script into natural Romanized Hinglish and keep English/medical/drug terms in crisp English. ")
-            } else {
-                append("The speaker is an Indian doctor dictating clinical notes in Indian-accented English with medical and drug terms. ")
-            }
             append("If the input is unclear, return it unchanged—never ask for text or reply conversationally. Never output Devanagari, Korean, Japanese, or other foreign scripts. ")
             if (candidates.isNotEmpty()) {
                 append("Candidate Indian formulary/clinical terms that may match this audio: ${candidates.joinToString(", ")}. ")
@@ -509,16 +615,10 @@ object CloudAsrClient {
             append("Output ONLY the final cleaned text with zero commentary or quotes.")
         }
 
-        val userContent = if (isHinglish && englishPass.isNotBlank() && !englishPass.equals(rawText, ignoreCase = true)) {
-            "[Hinglish Pass]: $rawText\n[English/Medical Pass]: $englishPass"
-        } else {
-            rawText
-        }
-
         for (model in GROQ_LLM_CHAIN) {
             if (isOnCooldown(model)) continue
             try {
-                val (code, body) = callGroqChatOnce(apiKey, model, sysPrompt, userContent)
+                val (code, body) = callGroqChatOnce(apiKey, model, sysPrompt, rawText)
                 if (code !in 200..299) continue
                 val choices = JSONObject(body).optJSONArray("choices") ?: continue
                 if (choices.length() == 0) continue
@@ -550,66 +650,56 @@ object CloudAsrClient {
     private fun transcribeMedicalCascade(ctx: Context, wavBytes: ByteArray): String {
         val stt = callGroqWhisperModel(ctx, wavBytes, STT_V3, language = "en")
             ?: callGroqWhisperModel(ctx, wavBytes, STT_TURBO, language = "en")
-            ?: callDeepgramStt(ctx, wavBytes, isHinglish = false)
-            ?: if (Prefs.getElevenLabsKey(ctx).isNotBlank()) callElevenLabsStt(ctx, wavBytes, languageCode = "en") else null
+            ?: callDeepgramStt(ctx, wavBytes, AsrEngineType.MEDICAL)
+            ?: if (Prefs.getElevenLabsKey(ctx).isNotBlank()) {
+                callElevenLabsStt(ctx, wavBytes, modelId = ELEVENLABS_SCRIBE_MEDICAL, languageCode = "en")
+            } else null
             ?: throw IllegalStateException("Add Groq or Deepgram API key in MedUkti")
         return if (stt.isNotBlank()) callGroqPolish(ctx, stt, isHinglish = false) else ""
     }
 
     private fun transcribeHinglishCascade(ctx: Context, wavBytes: ByteArray): String {
-        val hasGroq = Prefs.getGroqKey(ctx).isNotBlank()
-        // Split-bucket Dual-Pass: v3 (hi) + v3-turbo (en) doubles free Groq Hinglish capacity!
-        if (hasGroq && !isOnCooldown(STT_V3)) {
-            var hiText: String? = null
-            var enText: String? = null
-            val useTurboEn = !isOnCooldown(STT_TURBO)
-            val latch = CountDownLatch(if (useTurboEn) 2 else 1)
-
-            Thread {
-                try { hiText = callGroqWhisperModel(ctx, wavBytes, STT_V3, language = "hi") } catch (_: Exception) {} finally { latch.countDown() }
-            }.start()
-
-            if (useTurboEn) {
-                Thread {
-                    try { enText = callGroqWhisperModel(ctx, wavBytes, STT_TURBO, language = "en") } catch (_: Exception) {} finally { latch.countDown() }
-                }.start()
-            }
-
-            latch.await(12, TimeUnit.SECONDS)
-
-            val hi = hiText.orEmpty()
-            val en = enText.orEmpty()
-            if (hi.isNotBlank() || en.isNotBlank()) {
-                val primary = if (hi.isNotBlank()) hi else en
-                val secondary = if (hi.isNotBlank()) en else ""
-                return callGroqPolish(ctx, primary, isHinglish = true, englishPass = secondary)
-            }
-        }
-
-        // Instant fallback on Groq 429/cooldown: Deepgram Nova-3 Multi (1 fast call) -> Groq turbo single-pass -> ElevenLabs
-        val fallbackStt = callDeepgramStt(ctx, wavBytes, isHinglish = true)
+        // Strict single-pass Hindi/Hinglish cascade (never invokes language="en" so Hindi is never translated to English)
+        val stt = callGroqWhisperModel(ctx, wavBytes, STT_V3, language = "hi")
             ?: callGroqWhisperModel(ctx, wavBytes, STT_TURBO, language = "hi")
-            ?: if (Prefs.getElevenLabsKey(ctx).isNotBlank()) callElevenLabsStt(ctx, wavBytes, languageCode = null) else null
+            ?: callDeepgramStt(ctx, wavBytes, AsrEngineType.HINGLISH)
+            ?: if (Prefs.getElevenLabsKey(ctx).isNotBlank()) {
+                callElevenLabsStt(
+                    ctx,
+                    wavBytes,
+                    modelId = ELEVENLABS_SCRIBE_V3,
+                    languageCode = "hi",
+                    secondaryLanguageCodes = listOf("en")
+                )
+            } else null
             ?: throw IllegalStateException("Groq busy — add Deepgram key in MedUkti for unlimited backup")
 
-        return if (fallbackStt.isNotBlank()) callGroqPolish(ctx, fallbackStt, isHinglish = true) else ""
+        return if (stt.isNotBlank()) callGroqPolish(ctx, stt, isHinglish = true) else ""
     }
 
     private fun transcribeOdiaCascade(ctx: Context, wavBytes: ByteArray): String {
-        // ElevenLabs Scribe v2 primary; stop burning Groq LLM calls on Odia; fallback to Groq Whisper only if 11Labs fails
+        // ElevenLabs Scribe v3 primary (with English secondary hint for clinical terms) -> Deepgram Nova-3 native Odia -> Groq Whisper
         if (Prefs.getElevenLabsKey(ctx).isNotBlank()) {
             try {
-                return callElevenLabsStt(ctx, wavBytes, languageCode = "or")
+                return callElevenLabsStt(
+                    ctx,
+                    wavBytes,
+                    modelId = ELEVENLABS_SCRIBE_V3,
+                    languageCode = "or",
+                    secondaryLanguageCodes = listOf("en")
+                )
             } catch (e: Exception) {
-                val backup = callGroqWhisperModel(ctx, wavBytes, STT_V3, language = null)
+                val backup = callDeepgramStt(ctx, wavBytes, AsrEngineType.ODIA)
+                    ?: callGroqWhisperModel(ctx, wavBytes, STT_V3, language = null)
                     ?: callGroqWhisperModel(ctx, wavBytes, STT_TURBO, language = null)
                 if (backup != null) return backup
                 throw e
             }
         }
-        return callGroqWhisperModel(ctx, wavBytes, STT_V3, language = null)
+        return callDeepgramStt(ctx, wavBytes, AsrEngineType.ODIA)
+            ?: callGroqWhisperModel(ctx, wavBytes, STT_V3, language = null)
             ?: callGroqWhisperModel(ctx, wavBytes, STT_TURBO, language = null)
-            ?: throw IllegalStateException("Add your ElevenLabs API key in MedUkti")
+            ?: throw IllegalStateException("Add your ElevenLabs or Deepgram API key in MedUkti")
     }
 
     private fun capitalizeSentences(input: String): String {

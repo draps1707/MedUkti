@@ -533,13 +533,12 @@ class MicAnimView @JvmOverloads constructor(
                 ).also { orbKey2 = qCol; orbShader2 = it }
             }
         }
-        shaderMatrix.reset()
-        shaderMatrix.setScale(rx, ry)
-        shaderMatrix.postTranslate(cx, cy)
-        sh.setLocalMatrix(shaderMatrix)
         orbPaint.shader = sh
-        ovalRect.set(cx - rx, cy - ry, cx + rx, cy + ry)
-        canvas.drawOval(ovalRect, orbPaint)
+        canvas.save()
+        canvas.translate(cx, cy)
+        canvas.scale(rx, ry)
+        canvas.drawOval(-1f, -1f, 1f, 1f, orbPaint)
+        canvas.restore()
     }
 
     private fun drawMicGlyph(canvas: Canvas, cx: Float, cy: Float, h: Float, color: Int, alpha: Int) {

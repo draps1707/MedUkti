@@ -5,7 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 enum class AsrEngineType(val label: String, val badge: String) {
-    ODIA("ଓ — Odia (ElevenLabs Scribe v2)", "ଓ"),
+    ODIA("ଓ — Odia (Scribe v3 + Deepgram Backup)", "ଓ"),
     MEDICAL("🩺 — Medical / English (Groq + Deepgram Backup)", "🩺"),
     HINGLISH("हin — Hinglish + Medical (Groq + Deepgram Backup)", "हin"),
 }
