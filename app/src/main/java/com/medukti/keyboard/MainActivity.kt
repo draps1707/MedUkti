@@ -71,16 +71,24 @@ class MainActivity : AppCompatActivity() {
 
         val switchAutoListen = findViewById<Switch>(R.id.switchAutoListen)
         val switchUseBtMic = findViewById<Switch>(R.id.switchUseBtMic)
+        val switchPerAppMode = findViewById<Switch>(R.id.switchPerAppMode)
+        val switchLiveStream = findViewById<Switch>(R.id.switchLiveStream)
         val etPersonalDict = findViewById<EditText>(R.id.etPersonalDict)
+        val etVoiceMacros = findViewById<EditText>(R.id.etVoiceMacros)
         val etTestSandbox = findViewById<EditText>(R.id.etTestSandbox)
 
         etGroqKey.setText(Prefs.getGroqKey(this))
         etDeepgramKey.setText(Prefs.getDeepgramKey(this))
         etElevenLabsKey.setText(Prefs.getElevenLabsKey(this))
         etPersonalDict.setText(Prefs.getPersonalDict(this))
+        etVoiceMacros.setText(Prefs.getVoiceMacros(this))
         switchAutoListen.isChecked = Prefs.isAutoListen(this)
         switchUseBtMic.isChecked = Prefs.isUseBtMic(this)
+        switchPerAppMode.isChecked = Prefs.isPerAppMode(this)
+        switchLiveStream.isChecked = Prefs.isLiveStream(this)
         switchUseBtMic.setOnCheckedChangeListener { _, checked -> Prefs.setUseBtMic(this, checked) }
+        switchPerAppMode.setOnCheckedChangeListener { _, checked -> Prefs.setPerAppMode(this, checked) }
+        switchLiveStream.setOnCheckedChangeListener { _, checked -> Prefs.setLiveStream(this, checked) }
 
         findViewById<View>(R.id.btnEnableKb).setOnClickListener {
             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
@@ -121,9 +129,10 @@ class MainActivity : AppCompatActivity() {
             Prefs.setDeepgramKey(this, etDeepgramKey.text.toString())
             Prefs.setElevenLabsKey(this, etElevenLabsKey.text.toString())
             Prefs.setPersonalDict(this, etPersonalDict.text.toString())
+            Prefs.setVoiceMacros(this, etVoiceMacros.text.toString())
             val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("MedUkti Backup", Prefs.exportAllBundle(this)))
-            Toast.makeText(this, "Keys + Personal Fixes copied to clipboard!", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Keys + Fixes + Macros copied to clipboard!", Toast.LENGTH_SHORT).show()
         }
 
         findViewById<View>(R.id.btnRestoreAll).setOnClickListener {
@@ -134,8 +143,9 @@ class MainActivity : AppCompatActivity() {
                 etDeepgramKey.setText(Prefs.getDeepgramKey(this))
                 etElevenLabsKey.setText(Prefs.getElevenLabsKey(this))
                 etPersonalDict.setText(Prefs.getPersonalDict(this))
+                etVoiceMacros.setText(Prefs.getVoiceMacros(this))
                 updateStatus()
-                Toast.makeText(this, "Restored keys + Personal Fixes!", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Restored keys + Fixes + Macros!", Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(this, "Clipboard doesn't have a valid MedUkti backup", Toast.LENGTH_SHORT).show()
             }
@@ -147,7 +157,10 @@ class MainActivity : AppCompatActivity() {
             Prefs.setElevenLabsKey(this, etElevenLabsKey.text.toString())
             Prefs.setAutoListen(this, switchAutoListen.isChecked)
             Prefs.setUseBtMic(this, switchUseBtMic.isChecked)
+            Prefs.setPerAppMode(this, switchPerAppMode.isChecked)
+            Prefs.setLiveStream(this, switchLiveStream.isChecked)
             Prefs.setPersonalDict(this, etPersonalDict.text.toString())
+            Prefs.setVoiceMacros(this, etVoiceMacros.text.toString())
             requestNeededPermissions()
             updateStatus()
             Toast.makeText(this, "Settings saved!", Toast.LENGTH_SHORT).show()

@@ -44,7 +44,7 @@
                         android:id="@+id/tvVersionSubtitle"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="v9.2.0 • Medical, Hinglish &amp; Odia"
+                        android:text="v10.0.0 • Medical, Hinglish &amp; Odia"
                         android:textColor="#9AA5B4"
                         android:textSize="12sp" />
                 </LinearLayout>
@@ -424,6 +424,24 @@
                 android:text="Use Bluetooth headset mic (OFF = crisp phone mic)"
                 android:textColor="#E8EAED"
                 android:textSize="13sp" />
+
+            <Switch
+                android:id="@+id/switchPerAppMode"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Remember mode per app (WhatsApp vs Docs)"
+                android:textColor="#E8EAED"
+                android:textSize="13sp" />
+
+            <Switch
+                android:id="@+id/switchLiveStream"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="⚡ Live Stream typing (&lt;300ms via Deepgram)"
+                android:textColor="#E8EAED"
+                android:textSize="13sp" />
         </LinearLayout>
 
         <!-- Personal Fixes -->
@@ -456,6 +474,38 @@
                 android:textColor="#FFFFFF"
                 android:textColorHint="#6E7681"
                 android:textSize="13sp" />
+        </LinearLayout>
+
+        <!-- Voice Macros -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:background="@drawable/bg_card_dark"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="VOICE MACROS (say &quot;insert trigger&quot;)"
+                android:textColor="#2DD4BF"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <EditText
+                android:id="@+id/etVoiceMacros"
+                android:layout_width="match_parent"
+                android:layout_height="96dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_input_dark"
+                android:gravity="top|start"
+                android:hint="normal exam = CVS: S1 S2 heard..."
+                android:inputType="textMultiLine"
+                android:padding="10dp"
+                android:textColor="#FFFFFF"
+                android:textColorHint="#6E7681"
+                android:textSize="12sp" />
         </LinearLayout>
 
         <TextView

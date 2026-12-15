@@ -18,17 +18,28 @@ object Prefs {
     private const val KEY_ELEVENLABS_KEY = "elevenlabs_api_key"
     private const val KEY_AUTO_LISTEN = "auto_listen_ime"
     private const val KEY_USE_BT_MIC = "use_bt_headset_mic"
+    private const val KEY_PER_APP_MODE = "per_app_mode_memory"
+    private const val KEY_LIVE_STREAM = "live_stream_mode"
+    private const val KEY_APP_ENGINE_MAP = "app_engine_map_v1"
     private const val KEY_PERSONAL_DICT = "personal_dictionary"
+    private const val KEY_VOICE_MACROS = "voice_macros_v1"
     private const val KEY_DICTATION_HISTORY = "dictation_history_v1"
+
+    private const val DEFAULT_VOICE_MACROS =
+        "normal exam = CVS: S1 S2 heard, no murmur. RS: B/L NVBS, no added sounds. P/A: Soft, non-tender, no organomegaly. CNS: Conscious, oriented, no focal neurological deficit.\n" +
+        "vitals = Temp: Afebrile | PR: /min | BP: / mmHg | RR: /min | SpO2: % on RA | GRBS: mg/dL\n" +
+        "discharge advice = Plenty of oral fluids and adequate rest. Review in OPD after 5 days or earlier SOS if red-flag symptoms appear."
+
+    private fun parseEngine(raw: String?): AsrEngineType = when (raw) {
+        "ODIA", "GEMINI_ODIA" -> AsrEngineType.ODIA
+        "HINGLISH", "GROQ_HINGLISH" -> AsrEngineType.HINGLISH
+        else -> AsrEngineType.MEDICAL
+    }
 
     fun getEngine(ctx: Context): AsrEngineType {
         val raw = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
             .getString(KEY_ENGINE, AsrEngineType.MEDICAL.name)
-        return when (raw) {
-            "ODIA", "GEMINI_ODIA" -> AsrEngineType.ODIA
-            "HINGLISH", "GROQ_HINGLISH" -> AsrEngineType.HINGLISH
-            else -> AsrEngineType.MEDICAL
-        }
+        return parseEngine(raw)
     }
 
     fun isOdiaEngine(e: AsrEngineType): Boolean = e == AsrEngineType.ODIA
@@ -38,6 +49,53 @@ object Prefs {
     fun setEngine(ctx: Context, engine: AsrEngineType) {
         ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
             .putString(KEY_ENGINE, engine.name)
+            .apply()
+    }
+
+    fun isPerAppMode(ctx: Context): Boolean =
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean(KEY_PER_APP_MODE, true)
+
+    fun setPerAppMode(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_PER_APP_MODE, enabled)
+            .apply()
+    }
+
+    fun getAppEngine(ctx: Context, packageName: String?): AsrEngineType? {
+        if (packageName.isNullOrBlank()) return null
+        val raw = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+            .getString(KEY_APP_ENGINE_MAP, null) ?: return null
+        return try {
+            val obj = JSONObject(raw)
+            if (obj.has(packageName)) parseEngine(obj.optString(packageName)) else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun setAppEngine(ctx: Context, packageName: String?, engine: AsrEngineType) {
+        if (packageName.isNullOrBlank()) return
+        val prefs = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        val obj = try {
+            JSONObject(prefs.getString(KEY_APP_ENGINE_MAP, "{}") ?: "{}")
+        } catch (_: Exception) {
+            JSONObject()
+        }
+        obj.put(packageName, engine.name)
+        // Keep map compact (cap at 60 apps)
+        if (obj.length() > 60) {
+            val firstKey = obj.keys().next()
+            if (firstKey != packageName) obj.remove(firstKey)
+        }
+        prefs.edit().putString(KEY_APP_ENGINE_MAP, obj.toString()).apply()
+    }
+
+    fun isLiveStream(ctx: Context): Boolean =
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean(KEY_LIVE_STREAM, false)
+
+    fun setLiveStream(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_LIVE_STREAM, enabled)
             .apply()
     }
 
@@ -68,12 +126,49 @@ object Prefs {
             .apply()
     }
 
+    fun getVoiceMacros(ctx: Context): String {
+        val prefs = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        return if (prefs.contains(KEY_VOICE_MACROS)) {
+            prefs.getString(KEY_VOICE_MACROS, "") ?: ""
+        } else {
+            DEFAULT_VOICE_MACROS
+        }
+    }
+
+    fun setVoiceMacros(ctx: Context, raw: String) {
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+            .putString(KEY_VOICE_MACROS, raw.trim())
+            .apply()
+    }
+
+    fun matchVoiceMacro(ctx: Context, spoken: String): String? {
+        val normSpoken = spoken.trim().lowercase()
+            .replace(Regex("^(?:insert|macro|expand)\\s+"), "")
+            .trimEnd('.', ',', '!', '?')
+            .trim()
+        if (normSpoken.isEmpty()) return null
+        val raw = getVoiceMacros(ctx)
+        if (raw.isBlank()) return null
+        for (line in raw.lines()) {
+            val idx = line.indexOf('=')
+            if (idx > 0) {
+                val trigger = line.substring(0, idx).trim().lowercase()
+                val expansion = line.substring(idx + 1).trim()
+                if (trigger.isNotEmpty() && expansion.isNotEmpty() && normSpoken == trigger) {
+                    return expansion.replace("\\n", "\n")
+                }
+            }
+        }
+        return null
+    }
+
     fun exportAllBundle(ctx: Context): String {
         val obj = JSONObject()
         obj.put("groq", getGroqKey(ctx))
         obj.put("deepgram", getDeepgramKey(ctx))
         obj.put("elevenlabs", getElevenLabsKey(ctx))
         obj.put("fixes", getPersonalDict(ctx))
+        obj.put("macros", getVoiceMacros(ctx))
         return obj.toString()
     }
 
@@ -84,6 +179,7 @@ object Prefs {
             val d = obj.optString("deepgram", "").trim()
             val e = obj.optString("elevenlabs", "").trim()
             val f = obj.optString("fixes", "").trim()
+            val m = obj.optString("macros", "").trim()
             if (g.isNotBlank()) setGroqKey(ctx, g)
             if (d.isNotBlank()) setDeepgramKey(ctx, d)
             if (e.isNotBlank()) setElevenLabsKey(ctx, e)
@@ -95,7 +191,15 @@ object Prefs {
                     .joinToString("\n")
                 setPersonalDict(ctx, merged)
             }
-            g.isNotBlank() || d.isNotBlank() || e.isNotBlank() || f.isNotBlank()
+            if (m.isNotBlank()) {
+                val mergedM = (getVoiceMacros(ctx).lines() + m.lines())
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && "=" in it }
+                    .distinctBy { it.substringBefore('=').trim().lowercase() }
+                    .joinToString("\n")
+                setVoiceMacros(ctx, mergedM)
+            }
+            g.isNotBlank() || d.isNotBlank() || e.isNotBlank() || f.isNotBlank() || m.isNotBlank()
         } catch (_: Exception) {
             false
         }

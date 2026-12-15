@@ -11,8 +11,8 @@ android {
         applicationId = "com.medukti.keyboard"
         minSdk = 29
         targetSdk = 35
-        versionCode = 94
-        versionName = "9.2.0"
+        versionCode = 95
+        versionName = "10.0.0"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -59,4 +59,5 @@ dependencies {
     implementation("com.google.android.material:material:1.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }

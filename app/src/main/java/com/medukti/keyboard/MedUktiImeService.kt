@@ -23,6 +23,7 @@ import android.os.VibratorManager
 import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
@@ -67,6 +68,8 @@ class MedUktiImeService : InputMethodService() {
     private val pendingSegments = AtomicInteger(0)
     private val pendingUndeliveredText = AtomicReference<String?>(null)
     private val activeResolvedEngine = AtomicReference(AsrEngineType.MEDICAL)
+    private var activeStreamClient: LiveStreamClient? = null
+    private var bsRepeatCount = 0
 
     private var btnModeOdia: TextView? = null
     private var btnModeMedical: TextView? = null
@@ -120,6 +123,8 @@ class MedUktiImeService : InputMethodService() {
         try { unregisterReceiver(screenOffReceiver) } catch (_: Exception) {}
         mainHandler.removeCallbacksAndMessages(null)
         isListening.set(false)
+        activeStreamClient?.finishAndClose()
+        activeStreamClient = null
         liveLoopJob?.cancel()
         vadConsumerJob?.cancel()
         serviceScope.cancel()
@@ -160,6 +165,9 @@ class MedUktiImeService : InputMethodService() {
             val wasListening = isListening.get()
             val prevMode = Prefs.getEngine(this)
             Prefs.setEngine(this, mode)
+            if (Prefs.isPerAppMode(this)) {
+                Prefs.setAppEngine(this, currentInputEditorInfo?.packageName, mode)
+            }
             activeResolvedEngine.set(mode)
             refreshModeUi()
             userManuallyStopped = false
@@ -214,19 +222,27 @@ class MedUktiImeService : InputMethodService() {
 
         val bsRepeatRunnable = object : Runnable {
             override fun run() {
-                performBackspace()
-                mainHandler.postDelayed(this, 65L)
+                bsRepeatCount++
+                if (bsRepeatCount >= 10) {
+                    performWordBackspace()
+                    mainHandler.postDelayed(this, 110L)
+                } else {
+                    performBackspace()
+                    mainHandler.postDelayed(this, 65L)
+                }
             }
         }
         view.findViewById<View>(R.id.keyBackspace).setOnTouchListener { _, ev ->
             when (ev.action) {
                 MotionEvent.ACTION_DOWN -> {
                     buzz(10L)
+                    bsRepeatCount = 0
                     performBackspace()
                     mainHandler.postDelayed(bsRepeatRunnable, 350L)
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    bsRepeatCount = 0
                     mainHandler.removeCallbacks(bsRepeatRunnable)
                     true
                 }
@@ -234,9 +250,18 @@ class MedUktiImeService : InputMethodService() {
             }
         }
 
-        view.findViewById<View>(R.id.keyEnter).setOnClickListener {
+        val keyEnter = view.findViewById<View>(R.id.keyEnter)
+        keyEnter.setOnClickListener {
             buzz(14L)
             performEnterOrAction()
+        }
+        keyEnter.setOnLongClickListener {
+            buzz(18L)
+            try {
+                (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)?.showInputMethodPicker()
+            } catch (_: Exception) {
+            }
+            true
         }
 
         refreshModeUi()
@@ -251,6 +276,12 @@ class MedUktiImeService : InputMethodService() {
         }
         if (!restarting) {
             userManuallyStopped = false
+            // Per-App Mode Memory: automatically restore last mode used in this app
+            if (Prefs.isPerAppMode(this)) {
+                Prefs.getAppEngine(this, info?.packageName)?.let { remembered ->
+                    Prefs.setEngine(this, remembered)
+                }
+            }
         }
         refreshModeUi()
         activeResolvedEngine.set(Prefs.getEngine(this))
@@ -394,6 +425,25 @@ class MedUktiImeService : InputMethodService() {
         lastCommittedLen = 0
     }
 
+    private fun performWordBackspace() {
+        val ic = currentInputConnection ?: return
+        ic.finishComposingText()
+        val selected = ic.getSelectedText(0)
+        if (!selected.isNullOrEmpty()) {
+            ic.commitText("", 1)
+            lastCommittedLen = 0
+            return
+        }
+        val before = ic.getTextBeforeCursor(40, 0)?.toString().orEmpty()
+        if (before.isEmpty()) return
+        var idx = before.length
+        while (idx > 0 && before[idx - 1].isWhitespace()) idx--
+        while (idx > 0 && !before[idx - 1].isWhitespace()) idx--
+        val delCount = (before.length - idx).coerceAtLeast(1)
+        ic.deleteSurroundingText(delCount, 0)
+        lastCommittedLen = 0
+    }
+
     private fun undoLastCommitted() {
         val ic = currentInputConnection ?: return
         ic.finishComposingText()
@@ -422,7 +472,7 @@ class MedUktiImeService : InputMethodService() {
         lastCommittedLen = 0
     }
 
-    private fun commitTranscript(text: String) {
+    private fun commitTranscript(text: String, replaceSelection: Boolean = false) {
         val isPureNewline = text == "\n" || text == "\n\n"
         val rawClean = if (isPureNewline) text else text.trim()
         if (rawClean.isEmpty()) return
@@ -436,6 +486,14 @@ class MedUktiImeService : InputMethodService() {
                 return@post
             }
             ic.finishComposingText()
+
+            if (replaceSelection) {
+                ic.commitText(rawClean, 1)
+                lastCommittedLen = rawClean.length
+                lastCommittedPhrase = rawClean.trim()
+                serviceScope.launch(Dispatchers.IO) { Prefs.appendHistory(this@MedUktiImeService, rawClean) }
+                return@post
+            }
 
             val lowerCmd = rawClean.lowercase().trimEnd('.', ',', '!', '?')
             if (lowerCmd == "undo that" || lowerCmd == "delete last" || lowerCmd == "undo last") {
@@ -523,6 +581,12 @@ class MedUktiImeService : InputMethodService() {
             return
         }
 
+        // Determine if optional Deepgram Live WebSocket Streaming should run (never when text is selected for Highlight-to-Edit)
+        val hasSelectionAtStart = (currentInputConnection?.getSelectedText(0)?.toString()?.trim()?.length ?: 0) >= 2
+        val useLiveStream = Prefs.isLiveStream(this) &&
+            Prefs.getDeepgramKey(this).isNotBlank() &&
+            !hasSelectionAtStart
+
         activeResolvedEngine.set(selected)
         isListening.set(true)
         isProcessing = false
@@ -538,12 +602,25 @@ class MedUktiImeService : InputMethodService() {
                     )
                 }
                 try {
-                    val cursorCtx = withContext(Dispatchers.Main) {
-                        currentInputConnection?.getTextBeforeCursor(180, 0)?.toString()?.trim().orEmpty()
+                    val selectedText = withContext(Dispatchers.Main) {
+                        currentInputConnection?.getSelectedText(0)?.toString()?.trim().orEmpty()
                     }
-                    val res = CloudAsrClient.transcribeFinal(this@MedUktiImeService, segEngine, seg, cursorCtx)
-                    res.onSuccess { text ->
-                        if (text.isNotEmpty()) commitTranscript(text)
+                    val res = CloudAsrClient.transcribeFinal(this@MedUktiImeService, segEngine, seg)
+                    res.onSuccess { spokenText ->
+                        if (spokenText.isEmpty()) return@onSuccess
+                        if (selectedText.length >= 2) {
+                            // Highlight-to-Edit & Smart Voice Rewrite
+                            val rewriteRes = CloudAsrClient.rewriteSelectedText(this@MedUktiImeService, selectedText, spokenText)
+                            rewriteRes.onSuccess { rewritten ->
+                                if (rewritten.isNotEmpty()) commitTranscript(rewritten, replaceSelection = true)
+                            }.onFailure { err ->
+                                mainHandler.post {
+                                    Toast.makeText(this@MedUktiImeService, err.message ?: "Rewrite failed", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        } else {
+                            commitTranscript(spokenText)
+                        }
                     }.onFailure { err ->
                         mainHandler.post {
                             Toast.makeText(this@MedUktiImeService, err.message ?: "Network error", Toast.LENGTH_SHORT).show()
@@ -583,6 +660,42 @@ class MedUktiImeService : InputMethodService() {
             val audioMgr = getSystemService(AUDIO_SERVICE) as? AudioManager
             var btScoStarted = false
             var btCommDeviceSet = false
+            var streamClient: LiveStreamClient? = null
+            var streamingActive = false
+
+            fun openStream(engine: AsrEngineType) {
+                streamClient?.finishAndClose()
+                val client = LiveStreamClient(
+                    ctx = this@MedUktiImeService,
+                    engine = engine,
+                    onInterim = { interim ->
+                        mainHandler.post {
+                            currentInputConnection?.setComposingText(interim, 1)
+                        }
+                    },
+                    onFinal = { rawFinal ->
+                        val cleaned = CloudAsrClient.postProcessTranscript(this@MedUktiImeService, rawFinal, engine)
+                        if (cleaned.isNotEmpty()) {
+                            commitTranscript(cleaned)
+                        } else {
+                            mainHandler.post { currentInputConnection?.finishComposingText() }
+                        }
+                    },
+                    onError = { errMsg ->
+                        streamingActive = false
+                        mainHandler.post {
+                            currentInputConnection?.finishComposingText()
+                            Toast.makeText(this@MedUktiImeService, "Live Stream: $errMsg (using batch)", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                )
+                if (client.connect()) {
+                    streamClient = client
+                    activeStreamClient = client
+                    streamingActive = true
+                }
+            }
+
             try {
                 var preferredBt: AudioDeviceInfo? = null
                 val useBtMic = Prefs.isUseBtMic(this@MedUktiImeService)
@@ -626,6 +739,9 @@ class MedUktiImeService : InputMethodService() {
                 if (preferredBt != null) {
                     recorder.preferredDevice = preferredBt
                 }
+                if (useLiveStream) {
+                    openStream(activeResolvedEngine.get())
+                }
                 recorder.startRecording()
                 mainHandler.post {
                     if (isListening.get()) {
@@ -638,7 +754,6 @@ class MedUktiImeService : InputMethodService() {
                 val floatBuf = FloatArray(frameSamples)
                 val vadBuf = FloatArray(frameSamples)
                 val maxSegSamples = sampleRate * 25 // 25s uninterrupted speaking
-                val hangoverFrames = 38 // ~1.2s natural pause tolerance
                 val preRollSlots = 15 // 480 ms pre-roll so first soft syllable is never clipped
                 val speechBuf = FloatArray(maxSegSamples + frameSamples * (preRollSlots + 2))
                 var speechLen = 0
@@ -655,7 +770,9 @@ class MedUktiImeService : InputMethodService() {
                 while (isListening.get()) {
                     val switchedFrom = pendingModeSwitchFrom.getAndSet(null)
                     if (switchedFrom != null) {
-                        if (inSpeech && speechLen >= 8000 && activeSpeechFrames >= 8) {
+                        if (streamingActive) {
+                            openStream(activeResolvedEngine.get())
+                        } else if (inSpeech && speechLen >= 8000 && activeSpeechFrames >= 8) {
                             pendingSegments.incrementAndGet()
                             segmentChannel.trySend(speechBuf.copyOf(speechLen) to switchedFrom)
                         }
@@ -678,6 +795,13 @@ class MedUktiImeService : InputMethodService() {
                     }
                     val curEngine = activeResolvedEngine.get()
                     val rms = CloudAsrClient.computeRms(floatBuf, 0, read)
+
+                    if (streamingActive) {
+                        micAnimView?.updateAudioLevel(rms, rms >= 0.002f)
+                        streamClient?.sendPcm16(floatBuf, read)
+                        continue
+                    }
+
                     val vadProb = if (sileroVad != null && read == frameSamples) {
                         if (rms in 0.0008f..0.015f) {
                             val preGain = (0.030f / rms).coerceAtMost(4.0f)
@@ -747,6 +871,8 @@ class MedUktiImeService : InputMethodService() {
                         }
                     }
 
+                    // Adaptive hangover: ~0.83s for short quick replies (<1.3s speech), ~1.22s for longer clinical notes
+                    val hangoverFrames = if (activeSpeechFrames < 40) 26 else 38
                     val segDone = inSpeech && (silenceFrames >= hangoverFrames || speechLen >= maxSegSamples)
                     if (segDone) {
                         if (speechLen >= 8000 && activeSpeechFrames >= 8) {
@@ -761,7 +887,7 @@ class MedUktiImeService : InputMethodService() {
                     }
                 }
 
-                if (inSpeech && speechLen >= 8000 && activeSpeechFrames >= 8) {
+                if (!streamingActive && inSpeech && speechLen >= 8000 && activeSpeechFrames >= 8) {
                     val flushEngine = pendingModeSwitchFrom.getAndSet(null) ?: activeResolvedEngine.get()
                     pendingSegments.incrementAndGet()
                     segmentChannel.trySend(speechBuf.copyOf(speechLen) to flushEngine)
@@ -771,6 +897,9 @@ class MedUktiImeService : InputMethodService() {
                     Toast.makeText(this@MedUktiImeService, e.message ?: "Mic error", Toast.LENGTH_SHORT).show()
                 }
             } finally {
+                streamClient?.finishAndClose()
+                activeStreamClient = null
+                mainHandler.post { currentInputConnection?.finishComposingText() }
                 segmentChannel.close()
                 try { recorder?.stop() } catch (_: Exception) {}
                 try { recorder?.release() } catch (_: Exception) {}
@@ -802,16 +931,22 @@ class MedUktiImeService : InputMethodService() {
         }
     }
 
-    private fun stopContinuousDictation(userInitiated: Boolean = true) {
-        if (userInitiated) {
-            userManuallyStopped = true
-        }
+    private fun stopContinuousDictation(userInitiated: Boolean = false) {
+        if (userInitiated) userManuallyStopped = true
         pendingAutoListenJob?.cancel()
         pendingModeRestartRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingModeRestartRunnable = null
         isListening.set(false)
-        setMicUiState(MicUiState.POLISHING)
-        mainHandler.removeCallbacks(processingWatchdog)
-        mainHandler.postDelayed(processingWatchdog, 25000L)
+        activeStreamClient?.finishAndClose()
+        activeStreamClient = null
+        if (pendingSegments.get() > 0 || vadConsumerJob?.isActive == true) {
+            isProcessing = true
+            setMicUiState(MicUiState.POLISHING)
+            mainHandler.removeCallbacks(processingWatchdog)
+            mainHandler.postDelayed(processingWatchdog, 25000L)
+        } else {
+            isProcessing = false
+            setMicUiState(MicUiState.IDLE)
+        }
     }
 }

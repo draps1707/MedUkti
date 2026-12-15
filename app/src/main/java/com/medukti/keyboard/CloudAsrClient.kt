@@ -5,7 +5,6 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -223,49 +222,6 @@ object CloudAsrClient {
         return out
     }
 
-    private fun encodeWav16kMono(samples: FloatArray): ByteArray {
-        val boosted = normalizeGain(samples)
-        val leadPad = 1600
-        val tailPad = 1600
-        val totalSamples = leadPad + boosted.size + tailPad
-        val dataBytes = totalSamples * 2
-        val baos = ByteArrayOutputStream(44 + dataBytes)
-        val dos = DataOutputStream(baos)
-
-        fun writeIntLE(v: Int) {
-            dos.write(v and 0xFF)
-            dos.write((v shr 8) and 0xFF)
-            dos.write((v shr 16) and 0xFF)
-            dos.write((v shr 24) and 0xFF)
-        }
-
-        fun writeShortLE(v: Int) {
-            dos.write(v and 0xFF)
-            dos.write((v shr 8) and 0xFF)
-        }
-
-        dos.writeBytes("RIFF")
-        writeIntLE(36 + dataBytes)
-        dos.writeBytes("WAVEfmt ")
-        writeIntLE(16)
-        writeShortLE(1)
-        writeShortLE(1)
-        writeIntLE(16000)
-        writeIntLE(32000)
-        writeShortLE(2)
-        writeShortLE(16)
-        dos.writeBytes("data")
-        writeIntLE(dataBytes)
-
-        for (i in 0 until leadPad) writeShortLE(0)
-        for (s in boosted) {
-            writeShortLE((s.coerceIn(-0.99f, 0.99f) * 32767.0f).toInt())
-        }
-        for (i in 0 until tailPad) writeShortLE(0)
-        dos.flush()
-        return baos.toByteArray()
-    }
-
     fun testGroqKey(apiKey: String): String {
         if (apiKey.isBlank()) return "Groq: missing"
         return try {
@@ -372,7 +328,7 @@ object CloudAsrClient {
         return root.optString("text", "").trim()
     }
 
-    private fun callGroqWhisperModel(ctx: Context, wavBytes: ByteArray, model: String, language: String?): String? {
+    private fun callGroqWhisperModel(ctx: Context, audio: EncodedAudio, model: String, language: String?): String? {
         val apiKey = Prefs.getGroqKey(ctx)
         if (apiKey.isBlank() || isOnCooldown(model)) return null
 
@@ -393,9 +349,9 @@ object CloudAsrClient {
                 out.write("\r\n".toByteArray())
             }
             out.write("--$boundary\r\n".toByteArray())
-            out.write("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n".toByteArray())
-            out.write("Content-Type: audio/wav\r\n\r\n".toByteArray())
-            out.write(wavBytes)
+            out.write("Content-Disposition: form-data; name=\"file\"; filename=\"${audio.filename}\"\r\n".toByteArray())
+            out.write("Content-Type: ${audio.mimeType}\r\n\r\n".toByteArray())
+            out.write(audio.bytes)
             out.write("\r\n".toByteArray())
 
             writeField("model", model)
@@ -417,7 +373,7 @@ object CloudAsrClient {
         return parseWhisperVerboseJson(body)
     }
 
-    private fun buildDeepgramKeytermQuery(ctx: Context): String {
+    internal fun buildDeepgramKeytermQuery(ctx: Context): String {
         val merged = LinkedHashSet<String>()
         extractPersonalTerms(ctx, 15).forEach { term ->
             val clean = term.replace(Regex("[^A-Za-z0-9\\s\\-/]"), "").trim()
@@ -435,23 +391,23 @@ object CloudAsrClient {
         return sb.toString()
     }
 
-    private fun executeDeepgramRequest(apiKey: String, endpoint: String, wavBytes: ByteArray): Pair<Int, String> {
+    private fun executeDeepgramRequest(apiKey: String, endpoint: String, audio: EncodedAudio): Pair<Int, String> {
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 8000
             readTimeout = 20000
             doOutput = true
             setRequestProperty("Authorization", "Token $apiKey")
-            setRequestProperty("Content-Type", "audio/wav")
+            setRequestProperty("Content-Type", audio.mimeType)
         }
-        conn.outputStream.use { it.write(wavBytes) }
+        conn.outputStream.use { it.write(audio.bytes) }
         val code = conn.responseCode
         val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
             ?.bufferedReader()?.readText().orEmpty()
         return code to body
     }
 
-    private fun callDeepgramStt(ctx: Context, wavBytes: ByteArray, engine: AsrEngineType): String? {
+    private fun callDeepgramStt(ctx: Context, audio: EncodedAudio, engine: AsrEngineType): String? {
         val apiKey = Prefs.getDeepgramKey(ctx)
         if (apiKey.isBlank()) return null
 
@@ -461,10 +417,9 @@ object CloudAsrClient {
             AsrEngineType.ODIA -> "https://api.deepgram.com/v1/listen?model=nova-3&language=or&smart_format=true&punctuate=true"
         }
         val keytermQuery = if (engine != AsrEngineType.ODIA) buildDeepgramKeytermQuery(ctx) else ""
-        var (code, body) = executeDeepgramRequest(apiKey, baseEndpoint + keytermQuery, wavBytes)
-        // Safety fallback if any custom keyterm causes HTTP 400
+        var (code, body) = executeDeepgramRequest(apiKey, baseEndpoint + keytermQuery, audio)
         if (code == 400 && keytermQuery.isNotEmpty()) {
-            val retry = executeDeepgramRequest(apiKey, baseEndpoint, wavBytes)
+            val retry = executeDeepgramRequest(apiKey, baseEndpoint, audio)
             code = retry.first
             body = retry.second
         }
@@ -479,7 +434,7 @@ object CloudAsrClient {
 
     private fun executeElevenLabsRequest(
         apiKey: String,
-        wavBytes: ByteArray,
+        audio: EncodedAudio,
         modelId: String,
         languageCode: String?,
         secondaryLanguageCodes: List<String>
@@ -510,9 +465,9 @@ object CloudAsrClient {
                 }
             }
             out.writeBytes("--$boundary\r\n")
-            out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n")
-            out.writeBytes("Content-Type: audio/wav\r\n\r\n")
-            out.write(wavBytes)
+            out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"${audio.filename}\"\r\n")
+            out.writeBytes("Content-Type: ${audio.mimeType}\r\n\r\n")
+            out.write(audio.bytes)
             out.writeBytes("\r\n--$boundary--\r\n")
         }
         val code = conn.responseCode
@@ -523,7 +478,7 @@ object CloudAsrClient {
 
     private fun callElevenLabsStt(
         ctx: Context,
-        wavBytes: ByteArray,
+        audio: EncodedAudio,
         modelId: String,
         languageCode: String?,
         secondaryLanguageCodes: List<String> = emptyList()
@@ -532,10 +487,9 @@ object CloudAsrClient {
         if (apiKey.isBlank()) {
             throw IllegalStateException("Add your ElevenLabs API key in MedUkti")
         }
-        var (code, body) = executeElevenLabsRequest(apiKey, wavBytes, modelId, languageCode, secondaryLanguageCodes)
-        // Safety fallback if secondary_language_codes formatting ever returns 422
+        var (code, body) = executeElevenLabsRequest(apiKey, audio, modelId, languageCode, secondaryLanguageCodes)
         if (code == 422 && secondaryLanguageCodes.isNotEmpty()) {
-            val retry = executeElevenLabsRequest(apiKey, wavBytes, modelId, languageCode, emptyList())
+            val retry = executeElevenLabsRequest(apiKey, audio, modelId, languageCode, emptyList())
             code = retry.first
             body = retry.second
         }
@@ -578,6 +532,40 @@ object CloudAsrClient {
             updateProactiveCooldown(model, conn)
         }
         return code to body
+    }
+
+    /**
+     * Highlight-to-Edit & Smart Voice Rewrite: transforms user-selected text according
+     * to a spoken instruction (e.g. "make this polite", "format as SOAP note", "translate to Odia").
+     */
+    fun rewriteSelectedText(ctx: Context, selectedText: String, instruction: String): Result<String> {
+        val apiKey = Prefs.getGroqKey(ctx)
+        if (apiKey.isBlank()) {
+            return Result.failure(IllegalStateException("Add your Groq API key in MedUkti for voice rewrite"))
+        }
+        val sysPrompt = "You are a precise text editor and clinical writing assistant for an Indian doctor. " +
+            "Apply the user's spoken instruction to the provided selected text. " +
+            "Preserve all clinical facts, dosages, and numbers accurately unless asked to change them. " +
+            "Output ONLY the final rewritten text with zero preamble, commentary, markdown fences, or surrounding quotes."
+        val userContent = "Instruction: $instruction\n\nSelected text:\n$selectedText"
+        for (model in GROQ_LLM_CHAIN) {
+            if (isOnCooldown(model)) continue
+            try {
+                val (code, body) = callGroqChatOnce(apiKey, model, sysPrompt, userContent)
+                if (code !in 200..299) continue
+                val choices = JSONObject(body).optJSONArray("choices") ?: continue
+                if (choices.length() == 0) continue
+                val content = choices.getJSONObject(0)
+                    .optJSONObject("message")
+                    ?.optString("content", "")
+                    ?.trim()
+                    .orEmpty()
+                if (content.isNotBlank()) return Result.success(content)
+            } catch (_: Exception) {
+                continue
+            }
+        }
+        return Result.failure(IllegalStateException("Groq busy — could not rewrite selected text"))
     }
 
     private fun callGroqPolish(ctx: Context, rawText: String, isHinglish: Boolean = false): String {
@@ -647,58 +635,61 @@ object CloudAsrClient {
         return rawText
     }
 
-    private fun transcribeMedicalCascade(ctx: Context, wavBytes: ByteArray): String {
-        val stt = callGroqWhisperModel(ctx, wavBytes, STT_V3, language = "en")
-            ?: callGroqWhisperModel(ctx, wavBytes, STT_TURBO, language = "en")
-            ?: callDeepgramStt(ctx, wavBytes, AsrEngineType.MEDICAL)
+    private fun transcribeMedicalCascade(ctx: Context, audio: EncodedAudio): String {
+        val stt = callGroqWhisperModel(ctx, audio, STT_V3, language = "en")
+            ?: callGroqWhisperModel(ctx, audio, STT_TURBO, language = "en")
+            ?: callDeepgramStt(ctx, audio, AsrEngineType.MEDICAL)
             ?: if (Prefs.getElevenLabsKey(ctx).isNotBlank()) {
-                callElevenLabsStt(ctx, wavBytes, modelId = ELEVENLABS_SCRIBE_MEDICAL, languageCode = "en")
+                callElevenLabsStt(ctx, audio, modelId = ELEVENLABS_SCRIBE_MEDICAL, languageCode = "en")
             } else null
             ?: throw IllegalStateException("Add Groq or Deepgram API key in MedUkti")
-        return if (stt.isNotBlank()) callGroqPolish(ctx, stt, isHinglish = false) else ""
+        if (stt.isBlank()) return ""
+        Prefs.matchVoiceMacro(ctx, stt)?.let { return it }
+        return callGroqPolish(ctx, stt, isHinglish = false)
     }
 
-    private fun transcribeHinglishCascade(ctx: Context, wavBytes: ByteArray): String {
+    private fun transcribeHinglishCascade(ctx: Context, audio: EncodedAudio): String {
         // Strict single-pass Hindi/Hinglish cascade (never invokes language="en" so Hindi is never translated to English)
-        val stt = callGroqWhisperModel(ctx, wavBytes, STT_V3, language = "hi")
-            ?: callGroqWhisperModel(ctx, wavBytes, STT_TURBO, language = "hi")
-            ?: callDeepgramStt(ctx, wavBytes, AsrEngineType.HINGLISH)
+        val stt = callGroqWhisperModel(ctx, audio, STT_V3, language = "hi")
+            ?: callGroqWhisperModel(ctx, audio, STT_TURBO, language = "hi")
+            ?: callDeepgramStt(ctx, audio, AsrEngineType.HINGLISH)
             ?: if (Prefs.getElevenLabsKey(ctx).isNotBlank()) {
                 callElevenLabsStt(
                     ctx,
-                    wavBytes,
+                    audio,
                     modelId = ELEVENLABS_SCRIBE_V3,
                     languageCode = "hi",
                     secondaryLanguageCodes = listOf("en")
                 )
             } else null
             ?: throw IllegalStateException("Groq busy — add Deepgram key in MedUkti for unlimited backup")
-
-        return if (stt.isNotBlank()) callGroqPolish(ctx, stt, isHinglish = true) else ""
+        if (stt.isBlank()) return ""
+        Prefs.matchVoiceMacro(ctx, stt)?.let { return it }
+        return callGroqPolish(ctx, stt, isHinglish = true)
     }
 
-    private fun transcribeOdiaCascade(ctx: Context, wavBytes: ByteArray): String {
+    private fun transcribeOdiaCascade(ctx: Context, audio: EncodedAudio): String {
         // ElevenLabs Scribe v3 primary (with English secondary hint for clinical terms) -> Deepgram Nova-3 native Odia -> Groq Whisper
         if (Prefs.getElevenLabsKey(ctx).isNotBlank()) {
             try {
                 return callElevenLabsStt(
                     ctx,
-                    wavBytes,
+                    audio,
                     modelId = ELEVENLABS_SCRIBE_V3,
                     languageCode = "or",
                     secondaryLanguageCodes = listOf("en")
                 )
             } catch (e: Exception) {
-                val backup = callDeepgramStt(ctx, wavBytes, AsrEngineType.ODIA)
-                    ?: callGroqWhisperModel(ctx, wavBytes, STT_V3, language = null)
-                    ?: callGroqWhisperModel(ctx, wavBytes, STT_TURBO, language = null)
+                val backup = callDeepgramStt(ctx, audio, AsrEngineType.ODIA)
+                    ?: callGroqWhisperModel(ctx, audio, STT_V3, language = null)
+                    ?: callGroqWhisperModel(ctx, audio, STT_TURBO, language = null)
                 if (backup != null) return backup
                 throw e
             }
         }
-        return callDeepgramStt(ctx, wavBytes, AsrEngineType.ODIA)
-            ?: callGroqWhisperModel(ctx, wavBytes, STT_V3, language = null)
-            ?: callGroqWhisperModel(ctx, wavBytes, STT_TURBO, language = null)
+        return callDeepgramStt(ctx, audio, AsrEngineType.ODIA)
+            ?: callGroqWhisperModel(ctx, audio, STT_V3, language = null)
+            ?: callGroqWhisperModel(ctx, audio, STT_TURBO, language = null)
             ?: throw IllegalStateException("Add your ElevenLabs or Deepgram API key in MedUkti")
     }
 
@@ -735,6 +726,9 @@ object CloudAsrClient {
             lowCheck.contains("please provide the transcription")
         ) return ""
         if (text.isEmpty()) return ""
+
+        // Check local voice macro expansion (0 ms)
+        Prefs.matchVoiceMacro(ctx, text)?.let { return Normalizer.normalize(it, Normalizer.Form.NFC) }
 
         if (Prefs.isIndicScriptEngine(engine)) {
             text = text.replace(" |", "।").replace("|", "।")
@@ -773,7 +767,7 @@ object CloudAsrClient {
         text = MedicalNormalizer.normalize(ctx, text, engine)
 
         if (!Prefs.isIndicScriptEngine(engine)) {
-            text = text.replace(Regex("[^\\u0000-\\u024F\\s.,?!:;/'\"()\\-+%°]+"), " ")
+            text = text.replace(Regex("[^\\u0000-\\u024F\\s.,?!:;/'\"()\\-+%°|]+"), " ")
                 .replace(Regex("[ \t]{2,}"), " ").trim()
             if (text.isEmpty()) return ""
             text = capitalizeSentences(text)
@@ -823,12 +817,13 @@ object CloudAsrClient {
     fun transcribeFinal(ctx: Context, engine: AsrEngineType, samples: FloatArray, cursorContext: String = ""): Result<String> {
         return try {
             if (samples.size < 3200 || computeRms(samples) < 0.0008f) return Result.success("")
-            val wav = encodeWav16kMono(samples)
+            val boosted = normalizeGain(samples)
+            val audio = AudioEncoder.encode(ctx, boosted)
             val raw = runWithOneNetworkRetry {
                 when (engine) {
-                    AsrEngineType.MEDICAL -> transcribeMedicalCascade(ctx, wav)
-                    AsrEngineType.HINGLISH -> transcribeHinglishCascade(ctx, wav)
-                    AsrEngineType.ODIA -> transcribeOdiaCascade(ctx, wav)
+                    AsrEngineType.MEDICAL -> transcribeMedicalCascade(ctx, audio)
+                    AsrEngineType.HINGLISH -> transcribeHinglishCascade(ctx, audio)
+                    AsrEngineType.ODIA -> transcribeOdiaCascade(ctx, audio)
                 }
             }
             Result.success(postProcessTranscript(ctx, raw, engine))
