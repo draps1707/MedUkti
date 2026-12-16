@@ -786,22 +786,35 @@ object MedicalNormalizer {
         t = t.replace(Regex("(?i)\\bo\\s+d\\b"), "OD")
         t = t.replace(Regex("(?i)\\bt\\s+d\\s+s\\b"), "TDS")
         t = t.replace(Regex("(?i)\\b(?:vanampyl|one ample|1 ample)\\b"), "1 ampoule")
-        // Rx prefixes before drug/word
-        t = t.replace(Regex("(?i)\\btablet\\s+(?=[A-Za-z])"), "Tab. ")
-        t = Regex("(?i)\\btab\\s+([A-Za-z][A-Za-z0-9-]*)").replace(t) { m ->
+        // Rx prefixes: only abbreviate when followed by a recognized drug term (never mangle Hinglish like "tablet band karenge")
+        t = Regex("(?i)\\b(?:tab|tablet)\\s+([A-Za-z][A-Za-z0-9-]*)").replace(t) { m ->
             val nxt = m.groupValues[1]
             if (nxt.lowercase() in drugTermsLower) "Tab. $nxt" else m.value
         }
-        t = t.replace(Regex("(?i)\\b(?:inj|injection)\\s+(?=[A-Za-z])"), "Inj. ")
-        t = t.replace(Regex("(?i)\\b(?:cap|capsule)\\s+(?=[A-Za-z])"), "Cap. ")
-        t = t.replace(Regex("(?i)\\b(?:syp|syrup)\\s+(?=[A-Za-z])"), "Syp. ")
-        // Uppercase dosing/route tokens when following dose/drug
-        t = t.replace(Regex("(?i)\\b(od|bd|tds|qid|hs|sos|iv|im|sc)\\b(?=[.,;:\\s]|$)")) { m ->
-            m.value.uppercase()
+        t = Regex("(?i)\\b(?:inj|injection)\\s+([A-Za-z][A-Za-z0-9-]*)").replace(t) { m ->
+            val nxt = m.groupValues[1]
+            if (nxt.lowercase() in drugTermsLower) "Inj. $nxt" else m.value
         }
-        // Discharge summary & case history section headers
-        for ((phrase, heading) in SECTION_HEADINGS) {
-            t = t.replace(Regex("(?i)\\s*\\b${Regex.escape(phrase)}\\b[:.,]*\\s*"), "\n$heading ")
+        t = Regex("(?i)\\b(?:cap|capsule)\\s+([A-Za-z][A-Za-z0-9-]*)").replace(t) { m ->
+            val nxt = m.groupValues[1]
+            if (nxt.lowercase() in drugTermsLower) "Cap. $nxt" else m.value
+        }
+        t = Regex("(?i)\\b(?:syp|syrup)\\s+([A-Za-z][A-Za-z0-9-]*)").replace(t) { m ->
+            val nxt = m.groupValues[1]
+            if (nxt.lowercase() in drugTermsLower) "Syp. $nxt" else m.value
+        }
+        // Uppercase dosing/route tokens: always in Medical mode, or unambiguous clinical abbreviations in Hinglish
+        val routeRx = if (isMedicalMode) {
+            Regex("(?i)\\b(od|bd|tds|qid|hs|sos|iv|im|sc)\\b(?=[.,;:\\s]|$)")
+        } else {
+            Regex("(?i)\\b(bd|tds|qid|sos|iv)\\b(?=[.,;:\\s]|$)")
+        }
+        t = t.replace(routeRx) { m -> m.value.uppercase() }
+        // Discharge summary & case history section headers: ONLY in Medical mode at sentence/line start (never break Hinglish mid-sentence)
+        if (isMedicalMode) {
+            for ((phrase, heading) in SECTION_HEADINGS) {
+                t = t.replace(Regex("(?i)(?:^|(?<=[.?!\\n]\\s))\\b${Regex.escape(phrase)}\\b[:.,]*\\s*"), "\n$heading ")
+            }
         }
         return t.trim()
     }

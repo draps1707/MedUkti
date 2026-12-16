@@ -36,7 +36,7 @@ class LiveStreamClient(
             AsrEngineType.ODIA -> "wss://api.deepgram.com/v1/listen?model=nova-3&language=or"
         }
         val keyterms = if (engine != AsrEngineType.ODIA) CloudAsrClient.buildDeepgramKeytermQuery(ctx) else ""
-        val url = "$base&encoding=linear16&sample_rate=16000&channels=1&interim_results=true&smart_format=true&punctuate=true&endpointing=300$keyterms"
+        val url = "$base&encoding=linear16&sample_rate=16000&channels=1&interim_results=true&smart_format=true&punctuate=true&numerals=true&endpointing=350$keyterms"
 
         val req = Request.Builder()
             .url(url)
@@ -97,12 +97,21 @@ class LiveStreamClient(
     fun finishAndClose() {
         if (isClosed.getAndSet(true)) return
         isOpen.set(false)
+        val ws = webSocket
+        webSocket = null
+        if (ws == null) return
         try {
-            webSocket?.send("""{"type":"CloseStream"}""")
-            webSocket?.close(1000, "done")
+            // Send CloseStream and give Deepgram up to 1.5 s to flush final words before force-closing
+            ws.send("""{"type":"CloseStream"}""")
+            Thread({
+                try {
+                    Thread.sleep(1500L)
+                    ws.close(1000, "done")
+                } catch (_: Exception) {
+                }
+            }, "MedUkti-LiveClose").apply { isDaemon = true }.start()
         } catch (_: Exception) {
-        } finally {
-            webSocket = null
+            try { ws.close(1000, "done") } catch (_: Exception) {}
         }
     }
 

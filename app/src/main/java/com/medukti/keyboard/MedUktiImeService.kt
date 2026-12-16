@@ -678,6 +678,21 @@ class MedUktiImeService : InputMethodService() {
             var streamClient: LiveStreamClient? = null
             var streamingActive = false
 
+            val liveFinalChannel = Channel<Pair<String, AsrEngineType>>(Channel.UNLIMITED)
+            val liveFinalConsumer = serviceScope.launch(Dispatchers.IO) {
+                for ((rawFinal, finalEngine) in liveFinalChannel) {
+                    val cleaned = CloudAsrClient.polishLiveFinal(this@MedUktiImeService, rawFinal, finalEngine, topicContext = lastCommittedContext)
+                    if (cleaned.isNotEmpty()) {
+                        commitTranscript(cleaned, replaceComposing = true)
+                    } else {
+                        mainHandler.post {
+                            currentInputConnection?.setComposingText("", 1)
+                            currentInputConnection?.finishComposingText()
+                        }
+                    }
+                }
+            }
+
             fun openStream(engine: AsrEngineType) {
                 streamClient?.finishAndClose()
                 val client = LiveStreamClient(
@@ -689,17 +704,7 @@ class MedUktiImeService : InputMethodService() {
                         }
                     },
                     onFinal = { rawFinal ->
-                        serviceScope.launch(Dispatchers.IO) {
-                            val cleaned = CloudAsrClient.polishLiveFinal(this@MedUktiImeService, rawFinal, engine, topicContext = lastCommittedContext)
-                            if (cleaned.isNotEmpty()) {
-                                commitTranscript(cleaned, replaceComposing = true)
-                            } else {
-                                mainHandler.post {
-                                    currentInputConnection?.setComposingText("", 1)
-                                    currentInputConnection?.finishComposingText()
-                                }
-                            }
-                        }
+                        liveFinalChannel.trySend(rawFinal to engine)
                     },
                     onError = { errMsg ->
                         streamingActive = false
@@ -793,7 +798,7 @@ class MedUktiImeService : InputMethodService() {
                     if (switchedFrom != null) {
                         if (streamingActive) {
                             openStream(activeResolvedEngine.get())
-                        } else if (inSpeech && speechLen >= 8000 && activeSpeechFrames >= 8) {
+                        } else if (inSpeech && speechLen >= 4800 && activeSpeechFrames >= 4) {
                             pendingSegments.incrementAndGet()
                             segmentChannel.trySend(speechBuf.copyOf(speechLen) to switchedFrom)
                         }
@@ -842,10 +847,15 @@ class MedUktiImeService : InputMethodService() {
                             sileroVad.predict(floatBuf)
                         }
                     } else 1.0f
+                    // Silero VAD hysteresis: 0.45 to start speech, 0.25 to stay in speech (prevents soft word endings from cutting off)
                     val isSpeechFrame = if (sileroVad != null) {
-                        vadProb >= 0.45f && rms >= 0.0012f
+                        if (inSpeech) {
+                            vadProb >= 0.25f && rms >= 0.0008f
+                        } else {
+                            vadProb >= 0.45f && rms >= 0.0012f
+                        }
                     } else {
-                        rms >= 0.002f
+                        rms >= if (inSpeech) 0.0012f else 0.002f
                     }
 
                     micAnimView?.updateAudioLevel(rms, isSpeechFrame)
@@ -900,15 +910,15 @@ class MedUktiImeService : InputMethodService() {
                         }
                     }
 
-                    // Adaptive hangover + soft split window: never slice mid-word at 25s
+                    // Adaptive hangover + soft split window: natural thinking pauses without cutting mid-thought
                     val hangoverFrames = when {
-                        speechLen >= softSplitSamples -> 8 // ~256 ms breath pause after 22s -> clean clause split
-                        activeSpeechFrames < 40 -> 26      // ~0.83s for short quick replies
-                        else -> 38                         // ~1.22s for normal clinical notes
+                        speechLen >= softSplitSamples -> 10 // ~320 ms breath pause after 22s -> clean clause split
+                        activeSpeechFrames < 40 -> 34       // ~1.09s for short replies (gives room to recall a drug name)
+                        else -> 46                          // ~1.47s for longer clinical notes
                     }
                     val segDone = inSpeech && (silenceFrames >= hangoverFrames || speechLen >= maxSegSamples)
                     if (segDone) {
-                        if (speechLen >= 8000 && activeSpeechFrames >= 8) {
+                        if (speechLen >= 4800 && activeSpeechFrames >= 4) {
                             pendingSegments.incrementAndGet()
                             segmentChannel.trySend(speechBuf.copyOf(speechLen) to curEngine)
                         }
@@ -920,7 +930,7 @@ class MedUktiImeService : InputMethodService() {
                     }
                 }
 
-                if (!streamingActive && inSpeech && speechLen >= 8000 && activeSpeechFrames >= 8) {
+                if (!streamingActive && inSpeech && speechLen >= 4800 && activeSpeechFrames >= 4) {
                     val flushEngine = pendingModeSwitchFrom.getAndSet(null) ?: activeResolvedEngine.get()
                     pendingSegments.incrementAndGet()
                     segmentChannel.trySend(speechBuf.copyOf(speechLen) to flushEngine)
@@ -930,9 +940,21 @@ class MedUktiImeService : InputMethodService() {
                     Toast.makeText(this@MedUktiImeService, e.message ?: "Mic error", Toast.LENGTH_SHORT).show()
                 }
             } finally {
+                val hadStream = streamClient != null
                 streamClient?.finishAndClose()
                 activeStreamClient = null
-                mainHandler.post { currentInputConnection?.finishComposingText() }
+                if (hadStream) {
+                    // Let Deepgram flush final utterance before closing sequential consumer
+                    serviceScope.launch(Dispatchers.IO) {
+                        delay(1700L)
+                        liveFinalChannel.close()
+                        liveFinalConsumer.join()
+                        mainHandler.post { currentInputConnection?.finishComposingText() }
+                    }
+                } else {
+                    liveFinalChannel.close()
+                    mainHandler.post { currentInputConnection?.finishComposingText() }
+                }
                 segmentChannel.close()
                 try { recorder?.stop() } catch (_: Exception) {}
                 try { recorder?.release() } catch (_: Exception) {}

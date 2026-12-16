@@ -225,7 +225,7 @@ object CloudAsrClient {
             trimmed
         }
 
-        val maxGain = if (activeRms < 0.030f) 14.0f else 8.0f
+        val maxGain = if (activeRms < 0.030f) 10.0f else 8.0f
         val gain = if (activeRms < 0.10f) (0.10f / activeRms).coerceAtMost(maxGain) else 1.0f
         if (gain <= 1.05f) return src
         val out = FloatArray(src.size)
@@ -322,7 +322,7 @@ object CloudAsrClient {
                 val noSpeech = seg.optDouble("no_speech_prob", 0.0)
                 val avgLogProb = seg.optDouble("avg_logprob", 0.0)
                 val segText = seg.optString("text", "").trim()
-                if (segText.isEmpty() || noSpeech > 0.65 || avgLogProb < -1.25) continue
+                if (segText.isEmpty() || noSpeech > 0.80 || avgLogProb < -1.85) continue
                 val normCur = segText.lowercase().replace(Regex("[^a-z0-9\\u0900-\\u097F\\s]"), "").trim()
                 if (normCur.isEmpty()) continue
                 var isDup = false
@@ -430,8 +430,8 @@ object CloudAsrClient {
         if (apiKey.isBlank()) return null
 
         val baseEndpoint = when (engine) {
-            AsrEngineType.MEDICAL -> "https://api.deepgram.com/v1/listen?model=nova-3-medical&language=en-IN&smart_format=true&punctuate=true"
-            AsrEngineType.HINGLISH -> "https://api.deepgram.com/v1/listen?model=nova-3-medical&language=multi&smart_format=true&punctuate=true"
+            AsrEngineType.MEDICAL -> "https://api.deepgram.com/v1/listen?model=nova-3-medical&language=en-IN&smart_format=true&punctuate=true&numerals=true"
+            AsrEngineType.HINGLISH -> "https://api.deepgram.com/v1/listen?model=nova-3-medical&language=multi&smart_format=true&punctuate=true&numerals=true"
             AsrEngineType.ODIA -> "https://api.deepgram.com/v1/listen?model=nova-3&language=or&smart_format=true&punctuate=true"
         }
         val hintQuery = if (engine == AsrEngineType.HINGLISH) "&language_hint=hi&language_hint=en" else ""
@@ -482,8 +482,11 @@ object CloudAsrClient {
             }
             writeField("model_id", modelId)
             writeField("tag_audio_events", "false")
+            writeField("timestamps_granularity", "none")
+            writeField("num_speakers", "1")
             if (languageCode != null) writeField("language_code", languageCode)
             if (modelId == ELEVENLABS_SCRIBE_V3) {
+                writeField("numbers_format", "digits")
                 for (sec in secondaryLanguageCodes) {
                     writeField("secondary_language_codes", sec)
                 }
@@ -617,7 +620,7 @@ object CloudAsrClient {
         val personal = Prefs.getPersonalDict(ctx).trim()
         val combinedForHints = if (hasDual) "$rawText $secondaryRawText" else rawText
         val candidates = MedicalNormalizer.findCandidateHints(ctx, combinedForHints)
-        val cleanTopic = topicContext.trim().takeLast(180).replace(""", "'")
+        val cleanTopic = topicContext.trim().takeLast(180).replace('"', '\'')
 
         val sysPrompt = buildString {
             if (isHinglish) {
@@ -641,7 +644,7 @@ object CloudAsrClient {
             append("Strictly spellcheck every clinical/drug/anatomy word and acronym (neprotic -> nephrotic, intracocular -> intraocular, pelor -> pallor, aatri/aortri -> artery, Abogrofen -> Ibuprofen, BHD after murmur -> VHD, PSG and -> PSGN, Gfr -> GFR, C5T1 -> C5-T1), and reassemble phonetically garbled or split drugs, anatomy, and diagnoses using clinical context (e.g. Littles area / block plexus -> Little's area / Kiesselbach's plexus, Ciclopenic / serous obstetrics -> Aceclofenac / Serratiopeptidase, Deflazocut -> Deflazacort, Divoropsic parn / Trigavulin -> neuropathic pain / Pregabalin, Pentobrasoline / pento brajula -> Pantoprazole, Apik saban / profile axis -> Apixaban / prophylaxis, redni solan -> Prednisolone, prima koi -> Primaquine, crate bite -> krait bite, ankle closure glaucoma -> angle-closure glaucoma, Dantrolin -> Dantrolene, Rotavirin -> Drotaverine, Pemetrexed disodium). ")
             append("Use sentence context so normal English/Hindi words are never wrongly replaced. ")
             if (cleanTopic.isNotEmpty()) {
-                append("Prior sentence context (READ-ONLY for medical disambiguation — NEVER repeat, include, or rewrite any part of it in your output): "$cleanTopic". ")
+                append("Prior sentence context (READ-ONLY for medical disambiguation — NEVER repeat, include, or rewrite any part of it in your output): '$cleanTopic'. ")
             }
             append("If the input is unclear, return it unchanged—never ask for text or reply conversationally. Never output Devanagari, Korean, Japanese, or other foreign scripts. ")
             if (candidates.isNotEmpty()) {
