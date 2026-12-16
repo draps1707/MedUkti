@@ -55,6 +55,7 @@ class MedUktiImeService : InputMethodService() {
     private var isProcessing = false
     private var lastCommittedLen = 0
     private var lastCommittedPhrase = ""
+    @Volatile private var lastCommittedContext = ""
     private var pendingWrongPhrase: String? = null
     private var pendingRightPhrase: String? = null
     private var saveFixBar: View? = null
@@ -314,6 +315,7 @@ class MedUktiImeService : InputMethodService() {
 
     override fun onWindowHidden() {
         super.onWindowHidden()
+        lastCommittedContext = ""
         pendingAutoListenJob?.cancel()
         pendingModeRestartRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingModeRestartRunnable = null
@@ -369,17 +371,21 @@ class MedUktiImeService : InputMethodService() {
 
     private fun showPasteHistoryMenu(anchor: View) {
         val popup = PopupMenu(this, anchor)
-        popup.menu.add(0, -1, 0, "↺ Undo last phrase")
+        val tag = CloudAsrClient.lastPipelineTag
+        if (tag.isNotBlank()) {
+            popup.menu.add(0, -2, 0, "⚡ $tag").isEnabled = false
+        }
+        popup.menu.add(0, -1, 1, "↺ Undo last phrase")
         val hist = Prefs.getHistory(this)
         hist.forEachIndexed { idx, item ->
             val preview = if (item.length > 42) item.take(40) + "…" else item
-            popup.menu.add(0, idx, idx + 1, preview)
+            popup.menu.add(0, idx, idx + 2, preview)
         }
         popup.setOnMenuItemClickListener { m ->
-            if (m.itemId == -1) {
-                undoLastCommitted()
-            } else {
-                hist.getOrNull(m.itemId)?.takeIf { it.isNotEmpty() }?.let { commitQuickToken(it) }
+            when (m.itemId) {
+                -2 -> {}
+                -1 -> undoLastCommitted()
+                else -> hist.getOrNull(m.itemId)?.takeIf { it.isNotEmpty() }?.let { commitQuickToken(it) }
             }
             true
         }
@@ -548,6 +554,8 @@ class MedUktiImeService : InputMethodService() {
 
             val cleanCommitted = formatted.trim().trimEnd('.', ',', '!', '?')
             lastCommittedPhrase = cleanCommitted
+            val mergedCtx = if (lastCommittedContext.isBlank()) formatted.trim() else "$lastCommittedContext ${formatted.trim()}"
+            lastCommittedContext = mergedCtx.takeLast(180)
             serviceScope.launch(Dispatchers.IO) { Prefs.appendHistory(this@MedUktiImeService, outText) }
             val wrong = pendingWrongPhrase
             if (wrong != null && cleanCommitted.isNotEmpty() && cleanCommitted.length <= 40 &&
@@ -612,7 +620,7 @@ class MedUktiImeService : InputMethodService() {
                     val selectedText = withContext(Dispatchers.Main) {
                         currentInputConnection?.getSelectedText(0)?.toString()?.trim().orEmpty()
                     }
-                    val res = CloudAsrClient.transcribeFinal(this@MedUktiImeService, segEngine, seg)
+                    val res = CloudAsrClient.transcribeFinal(this@MedUktiImeService, segEngine, seg, cursorContext = lastCommittedContext)
                     res.onSuccess { spokenText ->
                         if (spokenText.isEmpty()) return@onSuccess
                         if (selectedText.length >= 2) {
@@ -681,13 +689,15 @@ class MedUktiImeService : InputMethodService() {
                         }
                     },
                     onFinal = { rawFinal ->
-                        val cleaned = CloudAsrClient.postProcessTranscript(this@MedUktiImeService, rawFinal, engine)
-                        if (cleaned.isNotEmpty()) {
-                            commitTranscript(cleaned, replaceComposing = true)
-                        } else {
-                            mainHandler.post {
-                                currentInputConnection?.setComposingText("", 1)
-                                currentInputConnection?.finishComposingText()
+                        serviceScope.launch(Dispatchers.IO) {
+                            val cleaned = CloudAsrClient.polishLiveFinal(this@MedUktiImeService, rawFinal, engine, topicContext = lastCommittedContext)
+                            if (cleaned.isNotEmpty()) {
+                                commitTranscript(cleaned, replaceComposing = true)
+                            } else {
+                                mainHandler.post {
+                                    currentInputConnection?.setComposingText("", 1)
+                                    currentInputConnection?.finishComposingText()
+                                }
                             }
                         }
                     },
@@ -763,7 +773,8 @@ class MedUktiImeService : InputMethodService() {
                 val shortBuf = ShortArray(frameSamples)
                 val floatBuf = FloatArray(frameSamples)
                 val vadBuf = FloatArray(frameSamples)
-                val maxSegSamples = sampleRate * 25 // 25s uninterrupted speaking
+                val softSplitSamples = sampleRate * 22 // After 22s, split cleanly on first ~256 ms breath pause
+                val maxSegSamples = sampleRate * 35 // 35s hard ceiling if speaker never pauses
                 val preRollSlots = 15 // 480 ms pre-roll so first soft syllable is never clipped
                 val speechBuf = FloatArray(maxSegSamples + frameSamples * (preRollSlots + 2))
                 var speechLen = 0
@@ -889,8 +900,12 @@ class MedUktiImeService : InputMethodService() {
                         }
                     }
 
-                    // Adaptive hangover: ~0.83s for short quick replies (<1.3s speech), ~1.22s for longer clinical notes
-                    val hangoverFrames = if (activeSpeechFrames < 40) 26 else 38
+                    // Adaptive hangover + soft split window: never slice mid-word at 25s
+                    val hangoverFrames = when {
+                        speechLen >= softSplitSamples -> 8 // ~256 ms breath pause after 22s -> clean clause split
+                        activeSpeechFrames < 40 -> 26      // ~0.83s for short quick replies
+                        else -> 38                         // ~1.22s for normal clinical notes
+                    }
                     val segDone = inSpeech && (silenceFrames >= hangoverFrames || speechLen >= maxSegSamples)
                     if (segDone) {
                         if (speechLen >= 8000 && activeSpeechFrames >= 8) {

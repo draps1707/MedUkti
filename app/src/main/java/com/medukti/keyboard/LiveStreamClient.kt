@@ -32,7 +32,7 @@ class LiveStreamClient(
 
         val base = when (engine) {
             AsrEngineType.MEDICAL -> "wss://api.deepgram.com/v1/listen?model=nova-3-medical&language=en-IN"
-            AsrEngineType.HINGLISH -> "wss://api.deepgram.com/v1/listen?model=nova-3-medical&language=multi"
+            AsrEngineType.HINGLISH -> "wss://api.deepgram.com/v1/listen?model=nova-3-medical&language=multi&language_hint=hi&language_hint=en"
             AsrEngineType.ODIA -> "wss://api.deepgram.com/v1/listen?model=nova-3&language=or"
         }
         val keyterms = if (engine != AsrEngineType.ODIA) CloudAsrClient.buildDeepgramKeytermQuery(ctx) else ""

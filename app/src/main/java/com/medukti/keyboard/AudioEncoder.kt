@@ -27,8 +27,8 @@ data class EncodedAudio(
 object AudioEncoder {
 
     private const val SAMPLE_RATE = 16000
-    private const val AAC_BITRATE = 32000
-    private const val MIN_SAMPLES_FOR_AAC = 32000 // 2.0 seconds
+    private const val AAC_BITRATE = 96000 // High-clarity 96 kbps AAC-LC only for marathon >45 s clips
+    private const val MIN_SAMPLES_FOR_AAC = 720000 // 45.0 seconds — keep normal dictations 100% lossless WAV
 
     fun encode(ctx: Context, boostedSamples: FloatArray): EncodedAudio {
         if (boostedSamples.size >= MIN_SAMPLES_FOR_AAC) {

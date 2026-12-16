@@ -11,7 +11,10 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.text.Normalizer
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.sqrt
 import kotlin.math.tanh
 
@@ -33,6 +36,15 @@ object CloudAsrClient {
         "openai/gpt-oss-20b",
         "qwen/qwen3.8-27b"
     )
+
+    // Last completed pipeline run tag for quick diagnostics in the History popup (e.g. "DG+W3 -> GPT-120B (1.4s)")
+    @Volatile
+    var lastPipelineTag: String = ""
+
+    // Dedicated 2-thread daemon pool for parallel Dual-Engine ASR (Deepgram nova-3-medical + Groq Whisper)
+    private val dualAsrPool = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "MedUkti-DualASR").apply { isDaemon = true }
+    }
 
     // In-memory rate-limit cooldown map: modelId -> epochMs when cooldown expires
     private val modelCooldownUntil = ConcurrentHashMap<String, Long>()
@@ -104,10 +116,16 @@ object CloudAsrClient {
 
     private val CORE_DEEPGRAM_KEYTERMS = listOf(
         "Ceftriaxone", "Levocetirizine", "Ivermectin", "Permethrin", "Piperacillin",
-        "Tazobactam", "Augmentin", "Azithromycin", "Empagliflozin", "Dapagliflozin",
-        "Sitagliptin", "Semaglutide", "Apixaban", "Sacubitril", "Metformin",
-        "Paracetamol", "Prednisolone", "Primaquine", "Drotaverine", "Norwegian scabies",
-        "Circle of Hebra", "SpO2", "CVA", "COPD", "CKD"
+        "Tazobactam", "Augmentin", "Azithromycin", "Clarithromycin", "Cefixime",
+        "Doxycycline", "Meropenem", "Vancomycin", "Pantoprazole", "Rabeprazole",
+        "Ondansetron", "Aceclofenac", "Paracetamol", "Serratiopeptidase", "Deflazacort",
+        "Prednisolone", "Pregabalin", "Nortriptyline", "Oxymetazoline", "Tranexamic acid",
+        "Apixaban", "Enoxaparin", "Clopidogrel", "Atorvastatin", "Metoprolol",
+        "Amlodipine", "Telmisartan", "Furosemide", "Spironolactone", "Sacubitril",
+        "Empagliflozin", "Dapagliflozin", "Sitagliptin", "Semaglutide", "Metformin",
+        "Glimepiride", "Donepezil", "Primaquine", "Drotaverine", "Kiesselbach's plexus",
+        "Little's area", "neuropathic pain", "prophylaxis", "atrial fibrillation",
+        "Norwegian scabies", "Circle of Hebra", "SpO2", "GFR", "CVA", "COPD", "CKD"
     )
 
     private val WHISPER_HALLUCINATIONS = listOf(
@@ -380,7 +398,7 @@ object CloudAsrClient {
             if (clean.length in 2..32) merged.add(clean)
         }
         for (t in CORE_DEEPGRAM_KEYTERMS) {
-            if (merged.size >= 30) break
+            if (merged.size >= 65) break
             merged.add(t)
         }
         if (merged.isEmpty()) return ""
@@ -416,8 +434,14 @@ object CloudAsrClient {
             AsrEngineType.HINGLISH -> "https://api.deepgram.com/v1/listen?model=nova-3-medical&language=multi&smart_format=true&punctuate=true"
             AsrEngineType.ODIA -> "https://api.deepgram.com/v1/listen?model=nova-3&language=or&smart_format=true&punctuate=true"
         }
+        val hintQuery = if (engine == AsrEngineType.HINGLISH) "&language_hint=hi&language_hint=en" else ""
         val keytermQuery = if (engine != AsrEngineType.ODIA) buildDeepgramKeytermQuery(ctx) else ""
-        var (code, body) = executeDeepgramRequest(apiKey, baseEndpoint + keytermQuery, audio)
+        var (code, body) = executeDeepgramRequest(apiKey, baseEndpoint + hintQuery + keytermQuery, audio)
+        if (code == 400 && (hintQuery.isNotEmpty() || keytermQuery.isNotEmpty())) {
+            val retry = executeDeepgramRequest(apiKey, baseEndpoint + keytermQuery, audio)
+            code = retry.first
+            body = retry.second
+        }
         if (code == 400 && keytermQuery.isNotEmpty()) {
             val retry = executeDeepgramRequest(apiKey, baseEndpoint, audio)
             code = retry.first
@@ -503,12 +527,12 @@ object CloudAsrClient {
         val payload = JSONObject().apply {
             put("model", model)
             put("temperature", 0.0)
-            if (model.contains("gpt-oss-120b", ignoreCase = true)) {
-                put("reasoning_effort", "medium")
-            } else if (model.contains("gpt-oss", ignoreCase = true)) {
+            if (model.contains("gpt-oss", ignoreCase = true)) {
                 put("reasoning_effort", "low")
+            } else if (model.contains("qwen", ignoreCase = true)) {
+                put("reasoning_effort", "none")
             }
-            put("max_tokens", 1536)
+            put("max_completion_tokens", 4096)
             put("messages", JSONArray().apply {
                 put(JSONObject().put("role", "system").put("content", sysPrompt))
                 put(JSONObject().put("role", "user").put("content", userContent))
@@ -516,8 +540,8 @@ object CloudAsrClient {
         }
         val conn = (URL(GROQ_CHAT_URL).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 7000
-            readTimeout = 15000
+            connectTimeout = 8000
+            readTimeout = 25000
             doOutput = true
             setRequestProperty("Authorization", "Bearer $apiKey")
             setRequestProperty("Content-Type", "application/json")
@@ -558,6 +582,7 @@ object CloudAsrClient {
                 val content = choices.getJSONObject(0)
                     .optJSONObject("message")
                     ?.optString("content", "")
+                    ?.replace(Regex("(?s)<think>.*?</think>"), "")
                     ?.trim()
                     .orEmpty()
                 if (content.isNotBlank()) return Result.success(content)
@@ -568,14 +593,32 @@ object CloudAsrClient {
         return Result.failure(IllegalStateException("Groq busy — could not rewrite selected text"))
     }
 
-    private fun callGroqPolish(ctx: Context, rawText: String, isHinglish: Boolean = false): String {
+    private fun shortModelLabel(modelId: String): String = when {
+        modelId.contains("120b", ignoreCase = true) -> "GPT-120B"
+        modelId.contains("20b", ignoreCase = true) -> "GPT-20B"
+        modelId.contains("qwen", ignoreCase = true) -> "Qwen-27B"
+        else -> modelId.substringAfterLast('/')
+    }
+
+    private fun callGroqPolish(
+        ctx: Context,
+        rawText: String,
+        isHinglish: Boolean = false,
+        secondaryRawText: String? = null,
+        topicContext: String = ""
+    ): Pair<String, String> {
         val apiKey = Prefs.getGroqKey(ctx)
-        if (apiKey.isBlank() || rawText.isBlank()) return rawText
+        if (apiKey.isBlank() || rawText.isBlank()) return rawText to "RAW"
+        val hasDual = !secondaryRawText.isNullOrBlank() &&
+            !secondaryRawText.trim().equals(rawText.trim(), ignoreCase = true)
         val wordCount = rawText.trim().split(Regex("\\s+")).count { tok -> tok.any { it.isLetterOrDigit() } }
-        if (wordCount < 2 && !isHinglish) return rawText
+        if (wordCount < 2 && !isHinglish && !hasDual) return rawText to "RAW"
 
         val personal = Prefs.getPersonalDict(ctx).trim()
-        val candidates = MedicalNormalizer.findCandidateHints(ctx, rawText)
+        val combinedForHints = if (hasDual) "$rawText $secondaryRawText" else rawText
+        val candidates = MedicalNormalizer.findCandidateHints(ctx, combinedForHints)
+        val cleanTopic = topicContext.trim().takeLast(180).replace(""", "'")
+
         val sysPrompt = buildString {
             if (isHinglish) {
                 append("STRICT RULE #1: NEVER translate Hindi words into English. ")
@@ -584,6 +627,10 @@ object CloudAsrClient {
             } else {
                 append("You are an ultra-fast medical transcription polisher for an Indian doctor dictating clinical notes in Indian-accented English with medical and drug terms. ")
             }
+            if (hasDual) {
+                append("DUAL-ASR FUSION: You are given TWO transcripts of the exact same spoken audio — Transcript A (Medical ASR, stronger on drug/anatomy/clinical terms) and Transcript B (General/Hindi ASR, stronger on natural conversational/Hindi phrasing). ")
+                append("Reconcile them into ONE accurate, faithful transcript: pick the true medical/drug/anatomy spelling whenever either heard it accurately, preserve every spoken clause once without duplicating sentences, and never invent unstated words. ")
+            }
             append("Fix punctuation, capitalization, and spelling while keeping spoken 'um' and 'uh' fillers as-is. ")
             append("Always end complete sentences with a period '.' or question mark '?'. Only omit a trailing period if the speaker stopped mid-clause before a preposition or verb (like 'planning to give him' or 'started on'), and use commas between drug/item lists instead of periods. ")
             append("Fix Indian-English clinical history slips (such as 'apparently already' -> 'apparently alright'). ")
@@ -591,8 +638,11 @@ object CloudAsrClient {
             append("e.g., Norwegian's cabbage / Cross-States ke beej -> Norwegian scabies / crusted scabies, scabis -> scabies, Circle of Hebra, history of CBA -> history of CVA, ")
             append("oseltamibhir -> Oseltamivir, carbimajol -> Carbimazole, epixabin -> Apixaban, pexofenadine -> Fexofenadine, Ciproheptadine -> Cyproheptadine, libocytogen -> Levocetirizine, acyclovia -> Acyclovir, Sacubitril ablastin -> Sacubitril/valsartan, ")
             append("and OPD Hinglish history words (e.g. Buddha Moses -> budhe mareez, kaha kho ja raha hai -> kahaan khujli ho raha hai, sahiyad -> shayad, ansar -> answer, BP ko sodan sol -> BP ko sudden fall). ")
-            append("Strictly spellcheck every clinical/drug/anatomy word and acronym (neprotic -> nephrotic, intracocular -> intraocular, pelor -> pallor, carotid aortri -> carotid artery, Abogrofen -> Ibuprofen, BHD after murmur -> VHD, PSG and -> PSGN), and reassemble comma- or space-split drug names and Hindi-homophone splits (e.g. redni, solan + steroid -> Prednisolone, prima koi near G6PD/malaria -> Primaquine, crate bite -> krait bite, ankle closure glaucoma -> angle-closure glaucoma, digestive Gem -> digestive enzyme, Dantrolin -> Dantrolene, Rotavirin -> Drotaverine, isophagic gastro-diuretoscopy -> esophagogastroduodenoscopy, Pemetrexed disodium). ")
+            append("Strictly spellcheck every clinical/drug/anatomy word and acronym (neprotic -> nephrotic, intracocular -> intraocular, pelor -> pallor, aatri/aortri -> artery, Abogrofen -> Ibuprofen, BHD after murmur -> VHD, PSG and -> PSGN, Gfr -> GFR, C5T1 -> C5-T1), and reassemble phonetically garbled or split drugs, anatomy, and diagnoses using clinical context (e.g. Littles area / block plexus -> Little's area / Kiesselbach's plexus, Ciclopenic / serous obstetrics -> Aceclofenac / Serratiopeptidase, Deflazocut -> Deflazacort, Divoropsic parn / Trigavulin -> neuropathic pain / Pregabalin, Pentobrasoline / pento brajula -> Pantoprazole, Apik saban / profile axis -> Apixaban / prophylaxis, redni solan -> Prednisolone, prima koi -> Primaquine, crate bite -> krait bite, ankle closure glaucoma -> angle-closure glaucoma, Dantrolin -> Dantrolene, Rotavirin -> Drotaverine, Pemetrexed disodium). ")
             append("Use sentence context so normal English/Hindi words are never wrongly replaced. ")
+            if (cleanTopic.isNotEmpty()) {
+                append("Prior sentence context (READ-ONLY for medical disambiguation — NEVER repeat, include, or rewrite any part of it in your output): "$cleanTopic". ")
+            }
             append("If the input is unclear, return it unchanged—never ask for text or reply conversationally. Never output Devanagari, Korean, Japanese, or other foreign scripts. ")
             if (candidates.isNotEmpty()) {
                 append("Candidate Indian formulary/clinical terms that may match this audio: ${candidates.joinToString(", ")}. ")
@@ -603,16 +653,24 @@ object CloudAsrClient {
             append("Output ONLY the final cleaned text with zero commentary or quotes.")
         }
 
+        val userPayload = if (hasDual) {
+            "Transcript A (Medical ASR): $rawText\n\nTranscript B (Hindi/General ASR): ${secondaryRawText!!.trim()}"
+        } else {
+            rawText
+        }
+        val refLen = maxOf(rawText.length, secondaryRawText?.length ?: 0)
+
         for (model in GROQ_LLM_CHAIN) {
             if (isOnCooldown(model)) continue
             try {
-                val (code, body) = callGroqChatOnce(apiKey, model, sysPrompt, rawText)
+                val (code, body) = callGroqChatOnce(apiKey, model, sysPrompt, userPayload)
                 if (code !in 200..299) continue
                 val choices = JSONObject(body).optJSONArray("choices") ?: continue
                 if (choices.length() == 0) continue
                 val content = choices.getJSONObject(0)
                     .optJSONObject("message")
                     ?.optString("content", "")
+                    ?.replace(Regex("(?s)<think>.*?</think>"), "")
                     ?.trim()
                     .orEmpty()
                 if (content.isBlank()) continue
@@ -623,74 +681,178 @@ object CloudAsrClient {
                     low.startsWith("here is") ||
                     low.startsWith("sure,") ||
                     low.contains("transcription you would like") ||
-                    content.length > rawText.length * 3 + 40
+                    content.length > refLen * 3 + 40
                 ) {
-                    return rawText
+                    return rawText to "RAW(guard)"
                 }
-                return content
+                return content to shortModelLabel(model)
             } catch (_: Exception) {
                 continue
             }
         }
-        return rawText
+        return rawText to "RAW(LLM fail)"
     }
 
-    private fun transcribeMedicalCascade(ctx: Context, audio: EncodedAudio): String {
-        val stt = callGroqWhisperModel(ctx, audio, STT_V3, language = "en")
-            ?: callGroqWhisperModel(ctx, audio, STT_TURBO, language = "en")
-            ?: callDeepgramStt(ctx, audio, AsrEngineType.MEDICAL)
-            ?: if (Prefs.getElevenLabsKey(ctx).isNotBlank()) {
-                callElevenLabsStt(ctx, audio, modelId = ELEVENLABS_SCRIBE_MEDICAL, languageCode = "en")
-            } else null
-            ?: throw IllegalStateException("Add Groq or Deepgram API key in MedUkti")
-        if (stt.isBlank()) return ""
-        Prefs.matchVoiceMacro(ctx, stt)?.let { return it }
-        return callGroqPolish(ctx, stt, isHinglish = false)
+    private fun runDualStt(
+        ctx: Context,
+        audio: EncodedAudio,
+        engine: AsrEngineType,
+        whisperLang: String
+    ): Triple<String?, String?, String> {
+        val hasDg = Prefs.getDeepgramKey(ctx).isNotBlank()
+        val hasGroq = Prefs.getGroqKey(ctx).isNotBlank() &&
+            (!isOnCooldown(STT_V3) || !isOnCooldown(STT_TURBO))
+
+        if (hasDg && hasGroq) {
+            val dgFuture = dualAsrPool.submit(Callable {
+                try { callDeepgramStt(ctx, audio, engine)?.trim()?.takeIf { it.isNotEmpty() } } catch (_: Exception) { null }
+            })
+            val wFuture = dualAsrPool.submit(Callable {
+                try {
+                    (callGroqWhisperModel(ctx, audio, STT_V3, language = whisperLang)
+                        ?: callGroqWhisperModel(ctx, audio, STT_TURBO, language = whisperLang))
+                        ?.trim()?.takeIf { it.isNotEmpty() }
+                } catch (_: Exception) { null }
+            })
+            val dgText = try { dgFuture.get(22, TimeUnit.SECONDS) } catch (_: Exception) { null }
+            val wText = try { wFuture.get(22, TimeUnit.SECONDS) } catch (_: Exception) { null }
+            return when {
+                dgText != null && wText != null -> Triple(dgText, wText, "DG+W3")
+                dgText != null -> Triple(dgText, null, "DG")
+                wText != null -> Triple(wText, null, "W3")
+                else -> Triple(null, null, "NONE")
+            }
+        }
+
+        val dgOnly = if (hasDg) {
+            try { callDeepgramStt(ctx, audio, engine)?.trim()?.takeIf { it.isNotEmpty() } } catch (_: Exception) { null }
+        } else null
+        if (dgOnly != null) return Triple(dgOnly, null, "DG")
+
+        val wOnly = if (hasGroq) {
+            try {
+                (callGroqWhisperModel(ctx, audio, STT_V3, language = whisperLang)
+                    ?: callGroqWhisperModel(ctx, audio, STT_TURBO, language = whisperLang))
+                    ?.trim()?.takeIf { it.isNotEmpty() }
+            } catch (_: Exception) { null }
+        } else null
+        if (wOnly != null) return Triple(wOnly, null, "W3")
+
+        return Triple(null, null, "NONE")
     }
 
-    private fun transcribeHinglishCascade(ctx: Context, audio: EncodedAudio): String {
-        // Strict single-pass Hindi/Hinglish cascade (never invokes language="en" so Hindi is never translated to English)
-        val stt = callGroqWhisperModel(ctx, audio, STT_V3, language = "hi")
-            ?: callGroqWhisperModel(ctx, audio, STT_TURBO, language = "hi")
-            ?: callDeepgramStt(ctx, audio, AsrEngineType.HINGLISH)
-            ?: if (Prefs.getElevenLabsKey(ctx).isNotBlank()) {
-                callElevenLabsStt(
+    private fun transcribeMedicalCascade(ctx: Context, audio: EncodedAudio, topicContext: String): String {
+        val t0 = System.currentTimeMillis()
+        var (primary, secondary, sttTag) = runDualStt(ctx, audio, AsrEngineType.MEDICAL, whisperLang = "en")
+        if (primary == null) {
+            if (Prefs.getElevenLabsKey(ctx).isNotBlank()) {
+                primary = callElevenLabsStt(ctx, audio, modelId = ELEVENLABS_SCRIBE_MEDICAL, languageCode = "en")
+                sttTag = "11L-Med"
+            } else {
+                throw IllegalStateException("Add Deepgram or Groq API key in MedUkti")
+            }
+        }
+        if (primary.isBlank()) return ""
+        Prefs.matchVoiceMacro(ctx, primary)?.let {
+            lastPipelineTag = "Macro (0ms)"
+            return it
+        }
+        val (polished, llmTag) = callGroqPolish(ctx, primary, isHinglish = false, secondaryRawText = secondary, topicContext = topicContext)
+        val sec = String.format("%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
+        lastPipelineTag = "$sttTag -> $llmTag ($sec)"
+        return polished
+    }
+
+    private fun transcribeHinglishCascade(ctx: Context, audio: EncodedAudio, topicContext: String): String {
+        val t0 = System.currentTimeMillis()
+        // Parallel Dual-Engine Consensus: Deepgram nova-3-medical (multi+hi/en) + Groq Whisper (hi) -> Groq LLM fusion & Romanization
+        var (primary, secondary, sttTag) = runDualStt(ctx, audio, AsrEngineType.HINGLISH, whisperLang = "hi")
+        if (primary == null) {
+            if (Prefs.getElevenLabsKey(ctx).isNotBlank()) {
+                primary = callElevenLabsStt(
                     ctx,
                     audio,
                     modelId = ELEVENLABS_SCRIBE_V3,
                     languageCode = "hi",
                     secondaryLanguageCodes = listOf("en")
                 )
-            } else null
-            ?: throw IllegalStateException("Groq busy — add Deepgram key in MedUkti for unlimited backup")
-        if (stt.isBlank()) return ""
-        Prefs.matchVoiceMacro(ctx, stt)?.let { return it }
-        return callGroqPolish(ctx, stt, isHinglish = true)
+                sttTag = "11L-v3"
+            } else {
+                throw IllegalStateException("Add Deepgram or Groq API key in MedUkti")
+            }
+        }
+        if (primary.isBlank()) return ""
+        Prefs.matchVoiceMacro(ctx, primary)?.let {
+            lastPipelineTag = "Macro (0ms)"
+            return it
+        }
+        val (polished, llmTag) = callGroqPolish(ctx, primary, isHinglish = true, secondaryRawText = secondary, topicContext = topicContext)
+        val sec = String.format("%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
+        lastPipelineTag = "$sttTag -> $llmTag ($sec)"
+        return polished
+    }
+
+    /**
+     * Polishes a finalized Live Stream utterance through Groq LLM (for Medical/Hinglish)
+     * before applying postProcessTranscript, so Live Stream gets the exact same clinical accuracy as batch mode.
+     */
+    fun polishLiveFinal(ctx: Context, rawFinal: String, engine: AsrEngineType, topicContext: String = ""): String {
+        val t0 = System.currentTimeMillis()
+        val trimmed = rawFinal.trim()
+        if (trimmed.isEmpty()) return ""
+        Prefs.matchVoiceMacro(ctx, trimmed)?.let {
+            lastPipelineTag = "Macro (0ms)"
+            return Normalizer.normalize(it, Normalizer.Form.NFC)
+        }
+        val (polished, llmTag) = when (engine) {
+            AsrEngineType.MEDICAL -> callGroqPolish(ctx, trimmed, isHinglish = false, topicContext = topicContext)
+            AsrEngineType.HINGLISH -> callGroqPolish(ctx, trimmed, isHinglish = true, topicContext = topicContext)
+            AsrEngineType.ODIA -> trimmed to "Live"
+        }
+        val sec = String.format("%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
+        lastPipelineTag = "Live-DG -> $llmTag ($sec)"
+        return postProcessTranscript(ctx, polished, engine)
     }
 
     private fun transcribeOdiaCascade(ctx: Context, audio: EncodedAudio): String {
+        val t0 = System.currentTimeMillis()
         // ElevenLabs Scribe v3 primary (with English secondary hint for clinical terms) -> Deepgram Nova-3 native Odia -> Groq Whisper
         if (Prefs.getElevenLabsKey(ctx).isNotBlank()) {
             try {
-                return callElevenLabsStt(
+                val res = callElevenLabsStt(
                     ctx,
                     audio,
                     modelId = ELEVENLABS_SCRIBE_V3,
                     languageCode = "or",
                     secondaryLanguageCodes = listOf("en")
                 )
+                lastPipelineTag = String.format("11L-v3 Odia (%.1fs)", (System.currentTimeMillis() - t0) / 1000.0)
+                return res
             } catch (e: Exception) {
-                val backup = callDeepgramStt(ctx, audio, AsrEngineType.ODIA)
-                    ?: callGroqWhisperModel(ctx, audio, STT_V3, language = null)
+                val dg = callDeepgramStt(ctx, audio, AsrEngineType.ODIA)
+                if (dg != null) {
+                    lastPipelineTag = String.format("DG-Odia (%.1fs)", (System.currentTimeMillis() - t0) / 1000.0)
+                    return dg
+                }
+                val w = callGroqWhisperModel(ctx, audio, STT_V3, language = null)
                     ?: callGroqWhisperModel(ctx, audio, STT_TURBO, language = null)
-                if (backup != null) return backup
+                if (w != null) {
+                    lastPipelineTag = String.format("W3-Odia (%.1fs)", (System.currentTimeMillis() - t0) / 1000.0)
+                    return w
+                }
                 throw e
             }
         }
-        return callDeepgramStt(ctx, audio, AsrEngineType.ODIA)
-            ?: callGroqWhisperModel(ctx, audio, STT_V3, language = null)
+        val dg = callDeepgramStt(ctx, audio, AsrEngineType.ODIA)
+        if (dg != null) {
+            lastPipelineTag = String.format("DG-Odia (%.1fs)", (System.currentTimeMillis() - t0) / 1000.0)
+            return dg
+        }
+        val w = callGroqWhisperModel(ctx, audio, STT_V3, language = null)
             ?: callGroqWhisperModel(ctx, audio, STT_TURBO, language = null)
             ?: throw IllegalStateException("Add your ElevenLabs or Deepgram API key in MedUkti")
+        lastPipelineTag = String.format("W3-Odia (%.1fs)", (System.currentTimeMillis() - t0) / 1000.0)
+        return w
     }
 
     private fun capitalizeSentences(input: String): String {
@@ -827,8 +989,8 @@ object CloudAsrClient {
             val audio = AudioEncoder.encode(ctx, boosted)
             val raw = runWithOneNetworkRetry {
                 when (engine) {
-                    AsrEngineType.MEDICAL -> transcribeMedicalCascade(ctx, audio)
-                    AsrEngineType.HINGLISH -> transcribeHinglishCascade(ctx, audio)
+                    AsrEngineType.MEDICAL -> transcribeMedicalCascade(ctx, audio, cursorContext)
+                    AsrEngineType.HINGLISH -> transcribeHinglishCascade(ctx, audio, cursorContext)
                     AsrEngineType.ODIA -> transcribeOdiaCascade(ctx, audio)
                 }
             }
