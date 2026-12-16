@@ -6,8 +6,8 @@ import org.json.JSONObject
 
 enum class AsrEngineType(val label: String, val badge: String) {
     ODIA("ଓ — Odia (Scribe v3 + Deepgram Backup)", "ଓ"),
-    MEDICAL("🩺 — Medical / English (Groq + Deepgram Backup)", "🩺"),
-    HINGLISH("हin — Hinglish + Medical (Groq + Deepgram Backup)", "हin"),
+    MEDICAL("🩺 — Medical / English (Dual-Engine: Deepgram Medical + Groq)", "🩺"),
+    HINGLISH("हin — Hinglish + Medical (Dual-Engine: Deepgram Medical + Groq)", "हin"),
 }
 
 object Prefs {

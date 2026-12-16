@@ -678,13 +678,15 @@ class MedUktiImeService : InputMethodService() {
             var streamClient: LiveStreamClient? = null
             var streamingActive = false
 
-            val liveFinalChannel = Channel<Pair<String, AsrEngineType>>(Channel.UNLIMITED)
+            val liveInterimGen = AtomicInteger(0)
+            val liveFinalChannel = Channel<Triple<String, AsrEngineType, Int>>(Channel.UNLIMITED)
             val liveFinalConsumer = serviceScope.launch(Dispatchers.IO) {
-                for ((rawFinal, finalEngine) in liveFinalChannel) {
+                for ((rawFinal, finalEngine, finalGen) in liveFinalChannel) {
                     val cleaned = CloudAsrClient.polishLiveFinal(this@MedUktiImeService, rawFinal, finalEngine, topicContext = lastCommittedContext)
+                    val matchesCurrentInterim = (liveInterimGen.get() == finalGen)
                     if (cleaned.isNotEmpty()) {
-                        commitTranscript(cleaned, replaceComposing = true)
-                    } else {
+                        commitTranscript(cleaned, replaceComposing = matchesCurrentInterim)
+                    } else if (matchesCurrentInterim) {
                         mainHandler.post {
                             currentInputConnection?.setComposingText("", 1)
                             currentInputConnection?.finishComposingText()
@@ -699,12 +701,13 @@ class MedUktiImeService : InputMethodService() {
                     ctx = this@MedUktiImeService,
                     engine = engine,
                     onInterim = { interim ->
+                        liveInterimGen.incrementAndGet()
                         mainHandler.post {
                             currentInputConnection?.setComposingText(interim, 1)
                         }
                     },
                     onFinal = { rawFinal ->
-                        liveFinalChannel.trySend(rawFinal to engine)
+                        liveFinalChannel.trySend(Triple(rawFinal, engine, liveInterimGen.get()))
                     },
                     onError = { errMsg ->
                         streamingActive = false
@@ -725,30 +728,35 @@ class MedUktiImeService : InputMethodService() {
                 var preferredBt: AudioDeviceInfo? = null
                 val useBtMic = Prefs.isUseBtMic(this@MedUktiImeService)
                 if (useBtMic && audioMgr != null) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        val hasBtMic = audioMgr.getDevices(AudioManager.GET_DEVICES_INPUTS).any {
-                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            val hasBtMic = audioMgr.getDevices(AudioManager.GET_DEVICES_INPUTS).any {
+                                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                            }
+                            val btDev = if (hasBtMic) audioMgr.availableCommunicationDevices.firstOrNull {
+                                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                            } else null
+                            if (btDev != null) {
+                                btCommDeviceSet = audioMgr.setCommunicationDevice(btDev)
+                                preferredBt = btDev
+                            }
+                        } else if (audioMgr.isBluetoothScoAvailableOffCall) {
+                            val hasBt = audioMgr.getDevices(AudioManager.GET_DEVICES_INPUTS).any {
                                 it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                            }
+                            if (hasBt) {
+                                @Suppress("DEPRECATION")
+                                audioMgr.startBluetoothSco()
+                                @Suppress("DEPRECATION")
+                                audioMgr.isBluetoothScoOn = true
+                                btScoStarted = true
+                            }
                         }
-                        val btDev = if (hasBtMic) audioMgr.availableCommunicationDevices.firstOrNull {
-                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-                        } else null
-                        if (btDev != null) {
-                            btCommDeviceSet = audioMgr.setCommunicationDevice(btDev)
-                            preferredBt = btDev
-                        }
-                    } else if (audioMgr.isBluetoothScoAvailableOffCall) {
-                        val hasBt = audioMgr.getDevices(AudioManager.GET_DEVICES_INPUTS).any {
-                            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-                        }
-                        if (hasBt) {
-                            @Suppress("DEPRECATION")
-                            audioMgr.startBluetoothSco()
-                            @Suppress("DEPRECATION")
-                            audioMgr.isBluetoothScoOn = true
-                            btScoStarted = true
-                        }
+                    } catch (_: Exception) {
+                        // Never let a Bluetooth permission/routing error kill the phone's built-in mic
+                        preferredBt = null
                     }
                 }
                 recorder = AudioRecord(
@@ -949,7 +957,9 @@ class MedUktiImeService : InputMethodService() {
                         delay(1700L)
                         liveFinalChannel.close()
                         liveFinalConsumer.join()
-                        mainHandler.post { currentInputConnection?.finishComposingText() }
+                        mainHandler.post {
+                            if (!isListening.get()) currentInputConnection?.finishComposingText()
+                        }
                     }
                 } else {
                     liveFinalChannel.close()
@@ -976,7 +986,7 @@ class MedUktiImeService : InputMethodService() {
                         isProcessing = true
                         setMicUiState(MicUiState.POLISHING)
                         mainHandler.removeCallbacks(processingWatchdog)
-                        mainHandler.postDelayed(processingWatchdog, 25000L)
+                        mainHandler.postDelayed(processingWatchdog, 35000L)
                     } else {
                         isProcessing = false
                         setMicUiState(MicUiState.IDLE)
@@ -998,7 +1008,7 @@ class MedUktiImeService : InputMethodService() {
             isProcessing = true
             setMicUiState(MicUiState.POLISHING)
             mainHandler.removeCallbacks(processingWatchdog)
-            mainHandler.postDelayed(processingWatchdog, 25000L)
+            mainHandler.postDelayed(processingWatchdog, 35000L)
         } else {
             isProcessing = false
             setMicUiState(MicUiState.IDLE)

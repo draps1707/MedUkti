@@ -629,7 +629,7 @@ object MedicalNormalizer {
         return word
     }
 
-    fun normalize(ctx: Context, raw: String, engine: AsrEngineType): String {
+    fun normalize(ctx: Context, raw: String, engine: AsrEngineType, llmPolished: Boolean = false): String {
         init(ctx)
         var text = raw.trim()
         if (text.isEmpty()) return ""
@@ -646,6 +646,12 @@ object MedicalNormalizer {
                 out.add(mapOdiaWordWithSuffix(w))
             }
             return cleanBrokenOdiaMatras(out.joinToString(" "))
+        }
+
+        // When Groq LLM already polished with full sentence context, skip blind fuzzy dictionary hijacking
+        // and apply only deterministic clinical formatting (BP/SpO2/Rx shorthand).
+        if (llmPolished) {
+            return formatClinicalShorthand(text, engine == AsrEngineType.MEDICAL)
         }
 
         // Split glued "tablet..." prefixes (e.g. "Tabletapagliprogene" -> "Tab. Dapagliflozin")

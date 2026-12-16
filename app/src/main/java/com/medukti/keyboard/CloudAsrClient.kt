@@ -526,14 +526,22 @@ object CloudAsrClient {
         return JSONObject(body).optString("text", "").trim()
     }
 
-    private fun callGroqChatOnce(apiKey: String, model: String, sysPrompt: String, userContent: String): Pair<Int, String> {
+    private fun callGroqChatOnce(
+        apiKey: String,
+        model: String,
+        sysPrompt: String,
+        userContent: String,
+        includeReasoningEffort: Boolean = true
+    ): Pair<Int, String> {
         val payload = JSONObject().apply {
             put("model", model)
             put("temperature", 0.0)
-            if (model.contains("gpt-oss", ignoreCase = true)) {
-                put("reasoning_effort", "low")
-            } else if (model.contains("qwen", ignoreCase = true)) {
-                put("reasoning_effort", "none")
+            if (includeReasoningEffort) {
+                if (model.contains("gpt-oss", ignoreCase = true)) {
+                    put("reasoning_effort", "low")
+                } else if (model.contains("qwen", ignoreCase = true)) {
+                    put("reasoning_effort", "none")
+                }
             }
             put("max_completion_tokens", 4096)
             put("messages", JSONArray().apply {
@@ -553,6 +561,9 @@ object CloudAsrClient {
         val code = conn.responseCode
         val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
             ?.bufferedReader()?.readText().orEmpty()
+        if (code == 400 && includeReasoningEffort) {
+            return callGroqChatOnce(apiKey, model, sysPrompt, userContent, includeReasoningEffort = false)
+        }
         if (code == 429) {
             markRateLimited(model, conn.getHeaderField("Retry-After"))
         } else if (code in 200..299) {
@@ -717,8 +728,35 @@ object CloudAsrClient {
                         ?.trim()?.takeIf { it.isNotEmpty() }
                 } catch (_: Exception) { null }
             })
-            val dgText = try { dgFuture.get(22, TimeUnit.SECONDS) } catch (_: Exception) { null }
-            val wText = try { wFuture.get(22, TimeUnit.SECONDS) } catch (_: Exception) { null }
+            // Wait for the first non-null result, then give the second engine at most 3.5 s to join consensus
+            val hardDeadline = System.currentTimeMillis() + 20_000L
+            var graceDeadline = hardDeadline
+            var dgDone = false
+            var wDone = false
+            var dgText: String? = null
+            var wText: String? = null
+
+            while (System.currentTimeMillis() < graceDeadline && (!dgDone || !wDone)) {
+                if (!dgDone && dgFuture.isDone) {
+                    dgDone = true
+                    dgText = try { dgFuture.get() } catch (_: Exception) { null }
+                    if (dgText != null && !wDone) {
+                        graceDeadline = minOf(hardDeadline, System.currentTimeMillis() + 3500L)
+                    }
+                }
+                if (!wDone && wFuture.isDone) {
+                    wDone = true
+                    wText = try { wFuture.get() } catch (_: Exception) { null }
+                    if (wText != null && !dgDone) {
+                        graceDeadline = minOf(hardDeadline, System.currentTimeMillis() + 3500L)
+                    }
+                }
+                if (!dgDone || !wDone) {
+                    try { Thread.sleep(40L) } catch (_: InterruptedException) { break }
+                }
+            }
+            if (!dgDone) dgFuture.cancel(true)
+            if (!wDone) wFuture.cancel(true)
             return when {
                 dgText != null && wText != null -> Triple(dgText, wText, "DG+W3")
                 dgText != null -> Triple(dgText, null, "DG")
@@ -744,7 +782,7 @@ object CloudAsrClient {
         return Triple(null, null, "NONE")
     }
 
-    private fun transcribeMedicalCascade(ctx: Context, audio: EncodedAudio, topicContext: String): String {
+    private fun transcribeMedicalCascade(ctx: Context, audio: EncodedAudio, topicContext: String): Pair<String, Boolean> {
         val t0 = System.currentTimeMillis()
         var (primary, secondary, sttTag) = runDualStt(ctx, audio, AsrEngineType.MEDICAL, whisperLang = "en")
         if (primary == null) {
@@ -755,18 +793,18 @@ object CloudAsrClient {
                 throw IllegalStateException("Add Deepgram or Groq API key in MedUkti")
             }
         }
-        if (primary.isBlank()) return ""
+        if (primary.isBlank()) return "" to false
         Prefs.matchVoiceMacro(ctx, primary)?.let {
             lastPipelineTag = "Macro (0ms)"
-            return it
+            return it to true
         }
         val (polished, llmTag) = callGroqPolish(ctx, primary, isHinglish = false, secondaryRawText = secondary, topicContext = topicContext)
         val sec = String.format("%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
         lastPipelineTag = "$sttTag -> $llmTag ($sec)"
-        return polished
+        return polished to !llmTag.startsWith("RAW")
     }
 
-    private fun transcribeHinglishCascade(ctx: Context, audio: EncodedAudio, topicContext: String): String {
+    private fun transcribeHinglishCascade(ctx: Context, audio: EncodedAudio, topicContext: String): Pair<String, Boolean> {
         val t0 = System.currentTimeMillis()
         // Parallel Dual-Engine Consensus: Deepgram nova-3-medical (multi+hi/en) + Groq Whisper (hi) -> Groq LLM fusion & Romanization
         var (primary, secondary, sttTag) = runDualStt(ctx, audio, AsrEngineType.HINGLISH, whisperLang = "hi")
@@ -784,15 +822,15 @@ object CloudAsrClient {
                 throw IllegalStateException("Add Deepgram or Groq API key in MedUkti")
             }
         }
-        if (primary.isBlank()) return ""
+        if (primary.isBlank()) return "" to false
         Prefs.matchVoiceMacro(ctx, primary)?.let {
             lastPipelineTag = "Macro (0ms)"
-            return it
+            return it to true
         }
         val (polished, llmTag) = callGroqPolish(ctx, primary, isHinglish = true, secondaryRawText = secondary, topicContext = topicContext)
         val sec = String.format("%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
         lastPipelineTag = "$sttTag -> $llmTag ($sec)"
-        return polished
+        return polished to !llmTag.startsWith("RAW")
     }
 
     /**
@@ -814,7 +852,8 @@ object CloudAsrClient {
         }
         val sec = String.format("%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
         lastPipelineTag = "Live-DG -> $llmTag ($sec)"
-        return postProcessTranscript(ctx, polished, engine)
+        val llmOk = engine != AsrEngineType.ODIA && !llmTag.startsWith("RAW")
+        return postProcessTranscript(ctx, polished, engine, llmPolished = llmOk)
     }
 
     private fun transcribeOdiaCascade(ctx: Context, audio: EncodedAudio): String {
@@ -882,7 +921,7 @@ object CloudAsrClient {
         return sb.toString()
     }
 
-    fun postProcessTranscript(ctx: Context, raw: String, engine: AsrEngineType): String {
+    fun postProcessTranscript(ctx: Context, raw: String, engine: AsrEngineType, llmPolished: Boolean = false): String {
         var text = Normalizer.normalize(raw.trim(), Normalizer.Form.NFC)
         val lowCheck = text.lowercase()
         if (lowCheck.startsWith("there is no audio") ||
@@ -929,7 +968,7 @@ object CloudAsrClient {
         }
 
         text = text.replace(Regex("(?i)\\bapparently\\s+already\\b"), "apparently alright")
-        text = MedicalNormalizer.normalize(ctx, text, engine)
+        text = MedicalNormalizer.normalize(ctx, text, engine, llmPolished = llmPolished)
 
         if (!Prefs.isIndicScriptEngine(engine)) {
             val latinOnly = text.replace(Regex("[^\\u0000-\\u024F\\s.,?!:;/'\"()\\-+%°|]+"), " ")
@@ -990,14 +1029,14 @@ object CloudAsrClient {
             if (samples.size < 3200 || computeRms(samples) < 0.0008f) return Result.success("")
             val boosted = normalizeGain(samples)
             val audio = AudioEncoder.encode(ctx, boosted)
-            val raw = runWithOneNetworkRetry {
+            val (raw, llmOk) = runWithOneNetworkRetry {
                 when (engine) {
                     AsrEngineType.MEDICAL -> transcribeMedicalCascade(ctx, audio, cursorContext)
                     AsrEngineType.HINGLISH -> transcribeHinglishCascade(ctx, audio, cursorContext)
-                    AsrEngineType.ODIA -> transcribeOdiaCascade(ctx, audio)
+                    AsrEngineType.ODIA -> transcribeOdiaCascade(ctx, audio) to false
                 }
             }
-            Result.success(postProcessTranscript(ctx, raw, engine))
+            Result.success(postProcessTranscript(ctx, raw, engine, llmPolished = llmOk))
         } catch (e: Exception) {
             Result.failure(e)
         }

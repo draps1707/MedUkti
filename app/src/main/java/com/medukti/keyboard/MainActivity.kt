@@ -86,6 +86,7 @@ class MainActivity : AppCompatActivity() {
         switchUseBtMic.isChecked = Prefs.isUseBtMic(this)
         switchPerAppMode.isChecked = Prefs.isPerAppMode(this)
         switchLiveStream.isChecked = Prefs.isLiveStream(this)
+        switchAutoListen.setOnCheckedChangeListener { _, checked -> Prefs.setAutoListen(this, checked) }
         switchUseBtMic.setOnCheckedChangeListener { _, checked -> Prefs.setUseBtMic(this, checked) }
         switchPerAppMode.setOnCheckedChangeListener { _, checked -> Prefs.setPerAppMode(this, checked) }
         switchLiveStream.setOnCheckedChangeListener { _, checked -> Prefs.setLiveStream(this, checked) }
