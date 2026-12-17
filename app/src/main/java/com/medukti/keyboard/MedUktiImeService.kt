@@ -918,12 +918,9 @@ class MedUktiImeService : InputMethodService() {
                         }
                     }
 
-                    // Adaptive hangover + soft split window: natural thinking pauses without cutting mid-thought
-                    val hangoverFrames = when {
-                        speechLen >= softSplitSamples -> 10 // ~320 ms breath pause after 22s -> clean clause split
-                        activeSpeechFrames < 40 -> 34       // ~1.09s for short replies (gives room to recall a drug name)
-                        else -> 46                          // ~1.47s for longer clinical notes
-                    }
+                    // Calm 1.55s thinking-pause hangover (prevents starter words like "Aur baaki..." from stranding);
+                    // after 22s, split cleanly on the first ~320 ms breath pause.
+                    val hangoverFrames = if (speechLen >= softSplitSamples) 10 else 48
                     val segDone = inSpeech && (silenceFrames >= hangoverFrames || speechLen >= maxSegSamples)
                     if (segDone) {
                         if (speechLen >= 4800 && activeSpeechFrames >= 4) {

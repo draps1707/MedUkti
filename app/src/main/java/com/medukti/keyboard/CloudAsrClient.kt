@@ -653,7 +653,7 @@ object CloudAsrClient {
             append("oseltamibhir -> Oseltamivir, carbimajol -> Carbimazole, epixabin -> Apixaban, pexofenadine -> Fexofenadine, Ciproheptadine -> Cyproheptadine, libocytogen -> Levocetirizine, acyclovia -> Acyclovir, Sacubitril ablastin -> Sacubitril/valsartan, ")
             append("and OPD Hinglish history words (e.g. Buddha Moses -> budhe mareez, kaha kho ja raha hai -> kahaan khujli ho raha hai, sahiyad -> shayad, ansar -> answer, BP ko sodan sol -> BP ko sudden fall). ")
             append("Strictly spellcheck every clinical/drug/anatomy word and acronym (neprotic -> nephrotic, intracocular -> intraocular, pelor -> pallor, aatri/aortri -> artery, Abogrofen -> Ibuprofen, BHD after murmur -> VHD, PSG and -> PSGN, Gfr -> GFR, C5T1 -> C5-T1), and reassemble phonetically garbled or split drugs, anatomy, and diagnoses using clinical context (e.g. Littles area / block plexus -> Little's area / Kiesselbach's plexus, Ciclopenic / serous obstetrics -> Aceclofenac / Serratiopeptidase, Deflazocut -> Deflazacort, Divoropsic parn / Trigavulin -> neuropathic pain / Pregabalin, Pentobrasoline / pento brajula -> Pantoprazole, Apik saban / profile axis -> Apixaban / prophylaxis, redni solan -> Prednisolone, prima koi -> Primaquine, crate bite -> krait bite, ankle closure glaucoma -> angle-closure glaucoma, Dantrolin -> Dantrolene, Rotavirin -> Drotaverine, Pemetrexed disodium). ")
-            append("Use sentence context so normal English/Hindi words are never wrongly replaced. ")
+            append("Eliminate accidental non-English/non-Hindi language leaks from multilingual ASR (e.g., Spanish 'idioma' -> 'edema') and repair nonsensical literal homophones using bedside clinical context (e.g., 'blender' -> 'blunder', 'peel' / 'D-PAL' in pallor context -> 'pale' / 'deep pale', 'Orbac' -> 'Aur baaki'), while never altering valid English/Hindi words that already fit the sentence. ")
             if (cleanTopic.isNotEmpty()) {
                 append("Prior sentence context (READ-ONLY for medical disambiguation — NEVER repeat, include, or rewrite any part of it in your output): '$cleanTopic'. ")
             }
@@ -741,14 +741,14 @@ object CloudAsrClient {
                     dgDone = true
                     dgText = try { dgFuture.get() } catch (_: Exception) { null }
                     if (dgText != null && !wDone) {
-                        graceDeadline = minOf(hardDeadline, System.currentTimeMillis() + 3500L)
+                        graceDeadline = minOf(hardDeadline, System.currentTimeMillis() + 1800L)
                     }
                 }
                 if (!wDone && wFuture.isDone) {
                     wDone = true
                     wText = try { wFuture.get() } catch (_: Exception) { null }
                     if (wText != null && !dgDone) {
-                        graceDeadline = minOf(hardDeadline, System.currentTimeMillis() + 3500L)
+                        graceDeadline = minOf(hardDeadline, System.currentTimeMillis() + 1800L)
                     }
                 }
                 if (!dgDone || !wDone) {
