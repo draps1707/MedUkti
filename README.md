@@ -1,63 +1,60 @@
-# Medଉକ୍ତି (MedUkti) v8.4.0 — Medical, Hinglish & Odia Voice Keyboard
+# Zip2Apk
 
-**Medଉକ୍ତି** (*Med* + *ଉକ୍ତି* / speech) is a fast, 100% free-tier Android voice-typing keyboard (`InputMethodService`) built for Indian doctors and Odia speakers. It runs with **<20 MB RAM, zero phone heating, and zero Accessibility permissions** (so banking and UPI apps never show security warnings).
+**ZIP on your phone → Smart Diff Push → GitHub Actions Release Build → Auto-Download → Native Android Installer.**
 
----
-
-## The 3-Mode Architecture (`ଓ` | `🩺` | `हin` | `🎤` | `📋` | `⌫`)
-
-Each mode is routed to the strongest free-tier cloud model for that language, paired with an ultra-fast **on-device clinical normalizer**:
-
-| Mode | Pill | Speech / AI Engine | Best For |
-| :--- | :---: | :--- | :--- |
-| **Odia** | `ଓ` | **ElevenLabs `scribe_v2`** (`language_code="or"`) + automatic **Google `gemini-3.8-flash`** fallback | Casual conversational Odisha Odia (*Puri, Cuttack, Berhampur, Sambalpuri, Rourkela*) + English code-switching |
-| **Medical** | `🩺` | **Groq `whisper-large-v3`** (`language="en"`) + **`openai/gpt-oss-120b`** polish + **`MedicalNormalizer`** | Indian-accented English clinical notes, OPD prescriptions, discharge summaries, and drug names |
-| **Hinglish** | `हin` | **Google `gemini-3.8-flash`** + **`MedicalNormalizer`** | Natural mixed Hindi + English in Roman script (*"Patient ko Ceftriaxone ke saath Azithromycin dena hai"*) |
+A zero-bloat, ad-free Android utility for turning any Android project `.zip` into an installed, signed Release APK in ~60 seconds—without opening a browser, running Git commands, or taking screenshots of build errors.
 
 ---
 
-## Key Features in v8.4.0
+## Core Features
 
-* **1-Tap Auto-Listen Bar:** Tapping `ଓ`, `🩺`, or `हin` switches modes and starts listening immediately. Long-pressing any mode pill opens Settings.
-* **Midnight Clinical Minimal UI:** Single slim row (`#0B0E14` Obsidian, `#1E2430` Charcoal, `#0D9488` Clinical Teal active pill, `#10B981` Emerald listening pulse, `#D97706` Amber polishing).
-* **On-Device Clinical Brain (`<2 ms`, 0 network lag):**
-  * **1,056 India-available generic drugs** (brand-free, updated through Nov 2026 CDSCO approvals) + **1,830 clinical terms** + 98k open medical lexicon compiled at build time.
-  * **Context-Locked Rescue:** Triggers fuzzy/skeleton drug rescue only after prescribing cues (`Tab.`, `Inj.`, `started on`, `gave him`) or on words with real drug/clinical suffixes (`-mycin`, `-gliflozin`, `-prazan`, `-mab`, `-itis`), preventing false overwrites of everyday words like `elderly`, `abdomen`, or `weakness`.
-  * **Medical Prefix Joiner & UK Spellings:** Rejoins split terms (`hepato megaly` → `hepatomegaly`, `pneumo thorax` → `pneumothorax`), enforces Indian/British clinical spellings (`oedema`, `dyspnoea`, `haematemesis`, `oesophagus`), and formats labs/acronyms (`USG abdomen`, `HRCT chest`, `2D Echo`, `LRTI`, `GERD`, `DVT`).
-* **Bluetooth Mic Auto-Routing:** Automatically routes `AudioRecord` to connected **Galaxy Buds 2 Pro / JBL / Sony** headset mics and restores normal phone audio on stop.
-* **1-Tap `📋` Paste + Last-15 Dictation History:** Tap `📋` to paste clipboard; **long-press `📋`** for `↺ Undo last phrase` and your last 15 dictated notes.
-* **Protected API Keys Vault & Backup:** Keys are tucked inside **Advanced Options** with accidental-paste confirmation, automatic background vault mirroring, and 1-tap `Backup All` / `Restore All` (JSON bundle).
-* **Built-in Test Sandbox & `keepScreenOn`:** Test all 3 modes right inside the app; screen stays awake automatically while listening.
+- **1-Screen Minimal UI:** Repo picker, Branch picker (auto-remembered), and one big **Pick ZIP & Build** button.
+- **Create New Repo In-App (`+`):** Starting a brand-new app? Tap `+` in the top bar, type a name, and Zip2Apk creates and selects the GitHub repo automatically—no browser needed.
+- **Share / Open-With Support:** Tap **Share → Zip2Apk** or **Open with → Zip2Apk** on any `.zip` file to start building immediately.
+- **No-Size-Limit Streaming & Smart Diffing:** Streams ZIPs directly to cache, strips wrapper folders, ignores junk (`build/`, `.gradle/`, `.git/`, `.idea/`), skips unchanged files via Git SHA-1, uploads normal files 6-way in parallel, and throttles >5 MB files sequentially to avoid OOM crashes.
+- **Automated Commit Messages:** Auto-formats commits as `RepoName • vX.Y • 19 Dec 2026, 01:15 AM` by reading `versionName` from Gradle.
+- **Background Foreground Service + Auto-Installer:** Monitors the GitHub Actions run in the background, downloads the signed Release APK, and opens Android's native **Install / Update** dialog automatically.
+- **Built-in Error Extractor + 1-Tap "Copy for Gemini":** When a build fails, Zip2Apk fetches the failed job log, strips timestamps and Gradle noise, extracts the exact compiler/Gradle error, and lets you copy or share a ready-to-paste fix prompt in one tap.
+- **Built-in Safeguards:**
+  - **Wrong-Repo Safety Net:** Prompts for confirmation if the ZIP filename doesn't match the selected repository.
+  - **`.github/` Protection:** Automatically preserves existing `.github/workflows/` files on GitHub if your uploaded ZIP doesn't include them.
+  - **Auto-Init Empty Repos:** Silently initializes brand-new empty repositories without throwing a `409` error.
+  - **Instant No-Workflow Check:** Notifies you immediately if a repo has no GitHub Actions workflow instead of polling.
+  - **Auto-Cancel Older Builds:** Cancels older queued/running builds on the same branch so your latest push compiles right away.
 
 ---
 
-## Choosing Your Architecture: 100% Online vs. Hybrid vs. 100% Offline
+## What's What (File Map)
 
-### 1. 100% Online (Current `v8.4.0` — Recommended)
-* **How to get it:** Use this `main` branch / `v8.4.0` APK directly.
-* **What you need:** Free-tier API keys from [Groq](https://console.groq.com/keys), [Google AI Studio](https://aistudio.google.com/apikey), and [ElevenLabs](https://elevenlabs.io/).
-* **Pros:** `<20 MB` RAM, zero overheating, instant startup, handles 5+ Odisha dialects and 1,056+ drugs effortlessly.
-* **Cons:** Requires internet; ElevenLabs free tier has a monthly credit cap (covered automatically by Gemini 3.8 fallback).
-
-### 2. 100% Offline (No Cloud APIs — `v4.2.4` / `v4.2.5`)
-* **How to get it:** Checkout the `v4.2.4` / `v4.2.5` release/commit (powered by `sherpa-onnx`, Silero VAD, `Whisper Large-v3-Turbo INT8 ~1.04 GB`, and `SraVaani 1.0 ONNX ~1.81 GB`).
-* **Pros:** Zero internet required, zero API keys, strong offline Odia (`SraVaani 1.0`).
-* **Cons (Why we moved off it):** Uses **2.8–4 GB RAM** on-device, causes heavy thermal throttling/battery drain, lags on older/midrange phones, and can freeze or crash background apps during long dictations.
-
-### 3. Hybrid (Best of Both Worlds)
-* **Light Hybrid (already in `v8.4.0`):** Cloud ASR (`Groq`/`Gemini`/`ElevenLabs`) + **Offline `MedicalNormalizer`** (`<15 MB` RAM) + local `AudioRecord` DSP/pre-roll.
-* **Heavy Hybrid (`v4.2.x` + `v6.x` mix):** If you have a 12 GB+ RAM device and want **Offline Odia (`SraVaani 1.0`)** with **Online Medical (`Groq Whisper`)**, combine `ModelDownloader.kt` + `sherpa-onnx` from `v4.2.5` for `ODIA` mode while keeping `CloudAsrClient.kt` for `MEDICAL` and `HINGLISH`. Expect ~2 GB RAM usage when Odia is loaded.
+| File | Purpose |
+| :--- | :--- |
+| `app/src/main/java/com/zip2apk/app/MainActivity.kt` | Minimal Jetpack Compose UI, repo/branch selectors, `+` new-repo creator, refresh button, Share/Open-With ZIP receiver, wrong-repo guard, and the 1-tap **Copy for Gemini** error card. |
+| `app/src/main/java/com/zip2apk/app/GitHubClient.kt` | Repo creation, streaming ZIP extractor, Git SHA-1 diffing, memory-safe parallel blob uploader, Actions status poller, reliable `ZipFile` APK artifact downloader, and Gradle/Kotlin error log extractor. |
+| `app/src/main/java/com/zip2apk/app/BuildService.kt` | Foreground service that runs the push → build → download pipeline in the background, updates notifications, and launches Android's package installer via `FileProvider`. |
+| `app/src/main/java/com/zip2apk/app/Prefs.kt` | Encrypted local storage (`EncryptedSharedPreferences`) for your GitHub Personal Access Token (PAT) and last-used repository/branch. |
+| `.github/workflows/build.yml` | Fast GitHub Actions workflow using Gradle caching, `-x lint -x test`, auto-incrementing `versionCode` (`github.run_number`), and fast Deflate artifacts. |
+| `.github/workflows/generate-keystore.yml` | 1-click workflow to generate a permanent `.jks` signing keystore and its `KEYSTORE_BASE64.txt` directly inside GitHub. |
 
 ---
 
 ## Quick Setup
-1. Install the APK from [GitHub Actions / Releases](../../releases).
-2. Open **Medଉକ୍ତି** → tap **Enable Keyboard** → enable **Medଉକ୍ତି Voice** → tap **Switch Keyboard**.
-3. Expand **Advanced Options (Keys, Models & Voice)** → paste your **Groq**, **Gemini**, and **ElevenLabs** keys → tap **Test Keys ✓** → tap **Save Settings**.
-4. Test all 3 modes right inside the **Test Voice Typing** box on the main screen.
 
----
+### 1. GitHub Personal Access Token (PAT)
+Tap the ⚙️ icon in Zip2Apk and paste your PAT:
+- **Classic PAT:** `repo` and `workflow` scopes.
+- **Fine-grained PAT:** `Administration (Read & Write)` (for creating new repos), `Contents (Read & Write)`, and `Actions (Read & Write)`.
 
-## Acknowledgments
-* **Speech & AI:** [Groq](https://console.groq.com/), [Google Gemini](https://aistudio.google.com/), [ElevenLabs Scribe](https://elevenlabs.io/), and [Project Vaani / SraVaani 1.0](https://vaani.iisc.ac.in/models/sravaani).
-* **Medical Lexicons:** [NLEM 2022](https://nppa.gov.in/nlem2022), CDSCO 2024–2026 approvals, KD Tripathi Pharmacology index, and [glutanimate/wordlist-medicalterms-en](https://github.com/glutanimate/wordlist-medicalterms-en).
+### 2. Permanent Release Signing (So Updates Never Ask to Uninstall)
+1. Go to **Actions → Generate Permanent Keystore → Run workflow**.
+2. Download the `permanent-keystore` artifact and open `KEYSTORE_BASE64.txt`.
+3. Add these 4 secrets under **Settings → Secrets and variables → Actions**:
+   - `KEYSTORE_BASE64` — contents of `KEYSTORE_BASE64.txt`
+   - `KEYSTORE_PASSWORD` — password you entered
+   - `KEY_ALIAS` — alias you entered
+   - `KEY_PASSWORD` — password you entered
+
+*(If these secrets are not set, `build.yml` automatically falls back to a temporary keystore so builds still succeed.)*
+
+### 3. Android Permissions
+- **Notifications:** Shows live build progress and alerts when the APK is ready (or if a build fails).
+- **Install unknown apps:** Required once so Zip2Apk can trigger Android's native installer.
