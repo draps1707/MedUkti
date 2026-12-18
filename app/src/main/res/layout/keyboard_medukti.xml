@@ -98,7 +98,120 @@
             android:textSize="13sp" />
     </LinearLayout>
 
+    <!-- Inline Samsung-style Clipboard & History Drawer (shown on Long-Press Paste) -->
     <LinearLayout
+        android:id="@+id/clipboardDrawer"
+        android:layout_width="match_parent"
+        android:layout_height="252dp"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="38dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingBottom="4dp">
+
+            <TextView
+                android:id="@+id/btnClipClose"
+                android:layout_width="34dp"
+                android:layout_height="32dp"
+                android:background="@drawable/bg_key_dark"
+                android:gravity="center"
+                android:text="←"
+                android:textColor="#E2E8F0"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnTabClipboard"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_key_accent"
+                android:gravity="center"
+                android:paddingHorizontal="12dp"
+                android:text="Clipboard"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnTabHistory"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:layout_marginStart="5dp"
+                android:background="@drawable/bg_key_dark"
+                android:gravity="center"
+                android:paddingHorizontal="12dp"
+                android:text="Dictated"
+                android:textColor="#9AA5B4"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="1dp"
+                android:layout_weight="1" />
+
+            <TextView
+                android:id="@+id/btnClipUndo"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:layout_marginEnd="5dp"
+                android:background="@drawable/bg_key_dark"
+                android:gravity="center"
+                android:paddingHorizontal="9dp"
+                android:text="↺ Undo"
+                android:textColor="#CBD5E1"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/btnClipClear"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:background="@drawable/bg_key_dark"
+                android:gravity="center"
+                android:paddingHorizontal="9dp"
+                android:text="Clear"
+                android:textColor="#F87171"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/tvClipPipelineTag"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:paddingHorizontal="4dp"
+            android:paddingBottom="4dp"
+            android:textColor="#94A3B8"
+            android:textSize="11sp"
+            android:visibility="gone" />
+
+        <ScrollView
+            android:id="@+id/clipScrollView"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:fadeScrollbars="true"
+            android:scrollbars="vertical">
+
+            <LinearLayout
+                android:id="@+id/clipGridContainer"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingTop="2dp"
+                android:paddingBottom="4dp" />
+        </ScrollView>
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/mainVoiceBar"
         android:layout_width="match_parent"
         android:layout_height="46dp"
         android:gravity="center_vertical"

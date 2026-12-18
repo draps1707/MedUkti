@@ -3,8 +3,12 @@ package com.medukti.keyboard
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Color
+import android.text.TextUtils
+import android.view.Gravity
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
@@ -24,10 +28,11 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.core.view.inputmethod.InputConnectionCompat
+import androidx.core.view.inputmethod.InputContentInfoCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -92,8 +97,19 @@ class MedUktiImeService : InputMethodService() {
     private val pendingUndeliveredText = AtomicReference<String?>(null)
     private val activeResolvedEngine = AtomicReference(AsrEngineType.MEDICAL)
     @Volatile private var activeStreamClient: LiveStreamClient? = null
+    @Volatile private var currentComposingPreview: String = ""
     private val liveInterimGen = AtomicInteger(0)
     private var bsRepeatCount = 0
+
+    private var mainVoiceBar: View? = null
+    private var clipboardDrawer: View? = null
+    private var btnTabClipboard: TextView? = null
+    private var btnTabHistory: TextView? = null
+    private var btnClipClear: TextView? = null
+    private var tvClipPipelineTag: TextView? = null
+    private var clipGridContainer: LinearLayout? = null
+    private var isShowingHistoryTab: Boolean = false
+    private var clipboardListener: ClipboardManager.OnPrimaryClipChangedListener? = null
 
     private var btnModeOdia: TextView? = null
     private var btnModeMedical: TextView? = null
@@ -136,14 +152,48 @@ class MedUktiImeService : InputMethodService() {
             null
         }
         ContextCompat.registerReceiver(this, screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
+        try {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+            val listener = ClipboardManager.OnPrimaryClipChangedListener {
+                syncPrimaryClipToPrefs()
+            }
+            cm?.addPrimaryClipChangedListener(listener)
+            clipboardListener = listener
+        } catch (_: Exception) {
+        }
+        syncPrimaryClipToPrefs()
         serviceScope.launch(Dispatchers.IO) {
             MedicalNormalizer.init(this@MedUktiImeService)
             SileroVadDetector.createOrNull(this@MedUktiImeService)
         }
     }
 
+    private fun syncPrimaryClipToPrefs() {
+        try {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+            val clip = cm.primaryClip ?: return
+            if (clip.itemCount <= 0) return
+            val text = clip.getItemAt(0).coerceToText(this)?.toString()?.trim().orEmpty()
+            if (text.isNotEmpty()) {
+                serviceScope.launch(Dispatchers.IO) {
+                    Prefs.addClipboardItem(this@MedUktiImeService, text)
+                    if (clipboardDrawer?.visibility == View.VISIBLE && !isShowingHistoryTab) {
+                        withContext(Dispatchers.Main) { renderClipboardGrid() }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onDestroy() {
         try { unregisterReceiver(screenOffReceiver) } catch (_: Exception) {}
+        try {
+            clipboardListener?.let { l ->
+                (getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager)?.removePrimaryClipChangedListener(l)
+            }
+            clipboardListener = null
+        } catch (_: Exception) {}
         mainHandler.removeCallbacksAndMessages(null)
         isListening.set(false)
         activeStreamClient?.finishAndClose()
@@ -166,6 +216,48 @@ class MedUktiImeService : InputMethodService() {
         tvSaveFixLabel = view.findViewById(R.id.tvSaveFixLabel)
         retryBar = view.findViewById(R.id.retryBar)
         tvRetryLabel = view.findViewById(R.id.tvRetryLabel)
+        mainVoiceBar = view.findViewById(R.id.mainVoiceBar)
+        clipboardDrawer = view.findViewById(R.id.clipboardDrawer)
+        btnTabClipboard = view.findViewById(R.id.btnTabClipboard)
+        btnTabHistory = view.findViewById(R.id.btnTabHistory)
+        btnClipClear = view.findViewById(R.id.btnClipClear)
+        tvClipPipelineTag = view.findViewById(R.id.tvClipPipelineTag)
+        clipGridContainer = view.findViewById(R.id.clipGridContainer)
+
+        view.findViewById<View>(R.id.btnClipClose)?.setOnClickListener {
+            buzz(12L)
+            closeClipboardDrawer()
+        }
+        btnTabClipboard?.setOnClickListener {
+            buzz(12L)
+            isShowingHistoryTab = false
+            updateClipboardTabUi()
+            renderClipboardGrid()
+        }
+        btnTabHistory?.setOnClickListener {
+            buzz(12L)
+            isShowingHistoryTab = true
+            updateClipboardTabUi()
+            renderClipboardGrid()
+        }
+        view.findViewById<View>(R.id.btnClipUndo)?.setOnClickListener {
+            buzz(14L)
+            undoLastCommitted()
+        }
+        btnClipClear?.setOnClickListener {
+            buzz(16L)
+            serviceScope.launch(Dispatchers.IO) {
+                val removed = Prefs.clearUnpinnedClipboardItems(this@MedUktiImeService)
+                withContext(Dispatchers.Main) {
+                    renderClipboardGrid()
+                    Toast.makeText(
+                        this@MedUktiImeService,
+                        if (removed > 0) "Cleared $removed unpinned clips" else "No unpinned clips to clear",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
 
         view.findViewById<View>(R.id.btnRetryClip)?.setOnClickListener {
             buzz(18L)
@@ -245,9 +337,9 @@ class MedUktiImeService : InputMethodService() {
             buzz(14L)
             pasteFromClipboard()
         }
-        view.findViewById<View>(R.id.keyPaste).setOnLongClickListener { anchor ->
+        view.findViewById<View>(R.id.keyPaste).setOnLongClickListener {
             buzz(20L)
-            showPasteHistoryMenu(anchor)
+            openClipboardDrawer()
             true
         }
 
@@ -359,6 +451,8 @@ class MedUktiImeService : InputMethodService() {
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         lastCommittedLen = 0
+        currentComposingPreview = ""
+        syncPrimaryClipToPrefs()
         pendingUndeliveredText.getAndSet(null)?.let { rescued ->
             if (rescued.isNotBlank()) commitTranscript(rescued)
         }
@@ -400,10 +494,11 @@ class MedUktiImeService : InputMethodService() {
     override fun onWindowHidden() {
         super.onWindowHidden()
         lastCommittedContext = ""
+        currentComposingPreview = ""
+        closeClipboardDrawer()
         pendingAutoListenJob?.cancel()
         micAnimView?.setMode(MicAnimView.Mode.IDLE, immediate = true)
         if (isListening.get()) {
-            // Clear any active inline composing preview so Android doesn't auto-commit raw text before final polish arrives
             try {
                 currentInputConnection?.setComposingText("", 1)
                 currentInputConnection?.finishComposingText()
@@ -456,47 +551,254 @@ class MedUktiImeService : InputMethodService() {
         }
     }
 
-    private fun showPasteHistoryMenu(anchor: View) {
-        val popup = PopupMenu(this, anchor)
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun openClipboardDrawer() {
+        syncPrimaryClipToPrefs()
+        if (isListening.get()) {
+            stopContinuousDictation(userInitiated = true)
+        }
+        isShowingHistoryTab = false
+        mainVoiceBar?.visibility = View.GONE
+        clipboardDrawer?.visibility = View.VISIBLE
         val tag = CloudAsrClient.lastPipelineTag
         if (tag.isNotBlank()) {
-            popup.menu.add(0, -2, 0, "⚡ $tag").isEnabled = false
+            tvClipPipelineTag?.text = "⚡ $tag"
+            tvClipPipelineTag?.visibility = View.VISIBLE
+        } else {
+            tvClipPipelineTag?.visibility = View.GONE
         }
-        popup.menu.add(0, -1, 1, "↺ Undo last phrase")
-        val hist = Prefs.getHistory(this)
-        hist.forEachIndexed { idx, item ->
-            val preview = if (item.length > 42) item.take(40) + "…" else item
-            popup.menu.add(0, idx, idx + 2, preview)
+        updateClipboardTabUi()
+        renderClipboardGrid()
+    }
+
+    private fun closeClipboardDrawer() {
+        clipboardDrawer?.visibility = View.GONE
+        mainVoiceBar?.visibility = View.VISIBLE
+    }
+
+    private fun updateClipboardTabUi() {
+        btnTabClipboard?.setBackgroundResource(if (!isShowingHistoryTab) R.drawable.bg_key_accent else R.drawable.bg_key_dark)
+        btnTabClipboard?.setTextColor(Color.parseColor(if (!isShowingHistoryTab) "#FFFFFF" else "#9AA5B4"))
+        btnTabHistory?.setBackgroundResource(if (isShowingHistoryTab) R.drawable.bg_key_accent else R.drawable.bg_key_dark)
+        btnTabHistory?.setTextColor(Color.parseColor(if (isShowingHistoryTab) "#FFFFFF" else "#9AA5B4"))
+        btnClipClear?.visibility = if (!isShowingHistoryTab) View.VISIBLE else View.GONE
+    }
+
+    private fun pasteTextSmart(text: String) {
+        if (text.isEmpty()) return
+        val ic = currentInputConnection ?: return
+        ic.beginBatchEdit()
+        try {
+            ic.finishComposingText()
+            currentComposingPreview = ""
+            val before = ic.getTextBeforeCursor(20, 0)?.toString() ?: ""
+            val needSpace = before.isNotEmpty() && !before.endsWith(" ") && !before.endsWith("\n") &&
+                !text.startsWith(" ") && !text.startsWith("\n")
+            val out = (if (needSpace) " " else "") + text
+            ic.commitText(out, 1)
+            lastCommittedLen = out.length
+        } finally {
+            ic.endBatchEdit()
         }
-        popup.setOnMenuItemClickListener { m ->
-            when (m.itemId) {
-                -2 -> {}
-                -1 -> undoLastCommitted()
-                else -> hist.getOrNull(m.itemId)?.takeIf { it.isNotEmpty() }?.let { commitQuickToken(it) }
+    }
+
+    private fun renderClipboardGrid() {
+        val container = clipGridContainer ?: return
+        container.removeAllViews()
+        if (!isShowingHistoryTab) {
+            val items = Prefs.getClipboardItems(this)
+            if (items.isEmpty()) {
+                container.addView(buildEmptyClipMessage("Nothing copied yet.\nCopy text anywhere and it appears here."))
+                return
             }
-            true
+            var i = 0
+            while (i < items.size) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(6) }
+                }
+                row.addView(buildClipboardCard(items[i], addEndMargin = true))
+                if (i + 1 < items.size) {
+                    row.addView(buildClipboardCard(items[i + 1], addEndMargin = false))
+                } else {
+                    row.addView(View(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, dp(1), 1f)
+                    })
+                }
+                container.addView(row)
+                i += 2
+            }
+        } else {
+            val hist = Prefs.getHistory(this)
+            if (hist.isEmpty()) {
+                container.addView(buildEmptyClipMessage("No dictated history yet."))
+                return
+            }
+            var i = 0
+            while (i < hist.size) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(6) }
+                }
+                row.addView(buildHistoryCard(hist[i], addEndMargin = true))
+                if (i + 1 < hist.size) {
+                    row.addView(buildHistoryCard(hist[i + 1], addEndMargin = false))
+                } else {
+                    row.addView(View(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, dp(1), 1f)
+                    })
+                }
+                container.addView(row)
+                i += 2
+            }
         }
-        popup.show()
+    }
+
+    private fun buildEmptyClipMessage(msg: String): TextView {
+        return TextView(this).apply {
+            text = msg
+            setTextColor(Color.parseColor("#64748B"))
+            textSize = 12.5f
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(36), dp(16), dp(36))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+    }
+
+    private fun buildClipboardCard(entry: Prefs.ClipboardEntry, addEndMargin: Boolean): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(if (entry.pinned) R.drawable.bg_clip_card_pinned else R.drawable.bg_clip_card)
+            setPadding(dp(9), dp(8), dp(9), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, dp(96), 1f).apply {
+                if (addEndMargin) marginEnd = dp(6)
+            }
+        }
+        val tvBody = TextView(this).apply {
+            text = entry.text
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 12f
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(24)
+            )
+        }
+        val btnPin = TextView(this).apply {
+            text = if (entry.pinned) "📌 Pinned" else "Pin"
+            setTextColor(Color.parseColor(if (entry.pinned) "#C4B5FD" else "#94A3B8"))
+            textSize = 10.5f
+            setPadding(dp(4), dp(2), dp(8), dp(2))
+            setOnClickListener {
+                buzz(12L)
+                Prefs.togglePinClipboardItem(this@MedUktiImeService, entry.id)
+                renderClipboardGrid()
+            }
+        }
+        val btnDel = TextView(this).apply {
+            text = "✕"
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12f
+            setPadding(dp(6), dp(2), dp(2), dp(2))
+            setOnClickListener {
+                buzz(12L)
+                Prefs.deleteClipboardItem(this@MedUktiImeService, entry.id)
+                renderClipboardGrid()
+            }
+        }
+        actions.addView(btnPin)
+        actions.addView(btnDel)
+        card.addView(tvBody)
+        card.addView(actions)
+        card.setOnClickListener {
+            buzz(14L)
+            pasteTextSmart(entry.text)
+            closeClipboardDrawer()
+        }
+        return card
+    }
+
+    private fun buildHistoryCard(textValue: String, addEndMargin: Boolean): View {
+        return TextView(this).apply {
+            text = textValue
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 12f
+            maxLines = 4
+            ellipsize = TextUtils.TruncateAt.END
+            setBackgroundResource(R.drawable.bg_clip_card)
+            setPadding(dp(9), dp(8), dp(9), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, dp(88), 1f).apply {
+                if (addEndMargin) marginEnd = dp(6)
+            }
+            setOnClickListener {
+                buzz(14L)
+                pasteTextSmart(textValue)
+                closeClipboardDrawer()
+            }
+        }
     }
 
     private fun pasteFromClipboard() {
         val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         val clip = cm.primaryClip
-        val text = if (clip != null && clip.itemCount > 0) {
-            clip.getItemAt(0).coerceToText(this)?.toString().orEmpty()
-        } else ""
-        if (text.isEmpty()) {
-            Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
-            return
+        if (clip != null && clip.itemCount > 0) {
+            val item = clip.getItemAt(0)
+            val uri = item.uri
+            val desc = clip.description
+            val mime = if (desc != null && desc.mimeTypeCount > 0) desc.getMimeType(0) else null
+            // Support pasting latest copied image into apps like Gemini/WhatsApp when Clipboard holds an image URI
+            if (uri != null && mime != null && mime.startsWith("image/")) {
+                val ic = currentInputConnection
+                val info = currentInputEditorInfo
+                if (ic != null && info != null) {
+                    val contentInfo = InputContentInfoCompat(uri, ClipDescription("MedUkti Paste", arrayOf(mime)), null)
+                    val ok = try {
+                        InputConnectionCompat.commitContent(
+                            ic,
+                            info,
+                            contentInfo,
+                            InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION,
+                            null
+                        )
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (ok) return
+                }
+            }
+            val text = item.coerceToText(this)?.toString().orEmpty()
+            if (text.isNotEmpty()) {
+                serviceScope.launch(Dispatchers.IO) { Prefs.addClipboardItem(this@MedUktiImeService, text) }
+                pasteTextSmart(text)
+                return
+            }
         }
-        val ic = currentInputConnection ?: return
-        ic.finishComposingText()
-        val before = ic.getTextBeforeCursor(20, 0)?.toString() ?: ""
-        val needSpace = before.isNotEmpty() && !before.endsWith(" ") && !before.endsWith("\n") &&
-            !text.startsWith(" ") && !text.startsWith("\n")
-        val out = (if (needSpace) " " else "") + text
-        ic.commitText(out, 1)
-        lastCommittedLen = out.length
+        val fallback = Prefs.getClipboardItems(this).firstOrNull()?.text.orEmpty()
+        if (fallback.isNotEmpty()) {
+            pasteTextSmart(fallback)
+        } else {
+            Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun commitQuickToken(token: String) {
@@ -603,12 +905,15 @@ class MedUktiImeService : InputMethodService() {
                 serviceScope.launch(Dispatchers.IO) { Prefs.appendHistory(this@MedUktiImeService, rawClean) }
                 return@post
             }
-            if (!replaceComposing) {
-                ic.finishComposingText()
-            }
-
             if (replaceSelection) {
-                ic.commitText(rawClean, 1)
+                ic.beginBatchEdit()
+                try {
+                    ic.finishComposingText()
+                    currentComposingPreview = ""
+                    ic.commitText(rawClean, 1)
+                } finally {
+                    ic.endBatchEdit()
+                }
                 lastCommittedLen = rawClean.length
                 lastCommittedPhrase = rawClean.trim()
                 serviceScope.launch(Dispatchers.IO) { Prefs.appendHistory(this@MedUktiImeService, rawClean) }
@@ -617,50 +922,78 @@ class MedUktiImeService : InputMethodService() {
 
             val lowerCmd = rawClean.lowercase().trimEnd('.', ',', '!', '?')
             if (lowerCmd == "undo that" || lowerCmd == "scratch that" || lowerCmd == "delete last" || lowerCmd == "undo last" || lowerCmd == "clear last") {
+                if (replaceComposing) {
+                    ic.setComposingText("", 1)
+                    ic.finishComposingText()
+                    currentComposingPreview = ""
+                }
                 undoLastCommitted()
                 return@post
             }
             if (isPureNewline) {
-                ic.commitText(rawClean, 1)
+                ic.beginBatchEdit()
+                try {
+                    if (!replaceComposing) ic.finishComposingText()
+                    currentComposingPreview = ""
+                    ic.commitText(rawClean, 1)
+                } finally {
+                    ic.endBatchEdit()
+                }
                 lastCommittedLen = rawClean.length
                 return@post
             }
 
-            if (replaceComposing) {
-                ic.setComposingText("", 1)
-                ic.finishComposingText()
+            // CRITICAL FIX: NEVER call setComposingText("", 1) before commitText()!
+            // Flashing the input box to empty resets Jetpack Compose TextFields (like Gemini) and drops commitText().
+            // Android's ic.commitText(outText, 1) atomically replaces the active composing span in ONE transaction.
+            val composingSnapshot = currentComposingPreview
+            val outText: String
+            val formatted: String
+            ic.beginBatchEdit()
+            try {
+                if (!replaceComposing) {
+                    ic.finishComposingText()
+                }
+                val rawBefore = ic.getTextBeforeCursor(composingSnapshot.length + 60, 0)?.toString() ?: ""
+                val before = if (replaceComposing && composingSnapshot.isNotEmpty() && rawBefore.endsWith(composingSnapshot)) {
+                    rawBefore.dropLast(composingSnapshot.length)
+                } else {
+                    rawBefore
+                }
+                val after = ic.getTextAfterCursor(1, 0)?.toString() ?: ""
+                val trimmedBefore = before.trimEnd()
+                val atSentenceStart = trimmedBefore.isEmpty() ||
+                    trimmedBefore.endsWith(".") ||
+                    trimmedBefore.endsWith("।") ||
+                    trimmedBefore.endsWith("?") ||
+                    trimmedBefore.endsWith("!") ||
+                    before.endsWith("\n")
+
+                formatted = if (atSentenceStart && rawClean[0] in 'a'..'z') {
+                    rawClean[0].uppercaseChar() + rawClean.substring(1)
+                } else {
+                    rawClean
+                }
+
+                val startsWithPunct = formatted[0] in listOf('.', '।', ',', '?', '!', '\n')
+                val needLeadingSpace = !startsWithPunct &&
+                    before.isNotEmpty() &&
+                    !before.endsWith(" ") &&
+                    !before.endsWith("\n")
+
+                val afterChar = after.firstOrNull()
+                val needTrailingSpace = afterChar != null &&
+                    !afterChar.isWhitespace() &&
+                    afterChar !in listOf('.', '।', ',', '?', '!', ')', ']', ':') &&
+                    !formatted.endsWith(" ") &&
+                    !formatted.endsWith("\n")
+
+                outText = (if (needLeadingSpace) " " else "") + formatted + (if (needTrailingSpace) " " else "")
+                ic.commitText(outText, 1)
+                currentComposingPreview = ""
+            } finally {
+                ic.endBatchEdit()
             }
-            val before = ic.getTextBeforeCursor(50, 0)?.toString() ?: ""
-            val after = ic.getTextAfterCursor(1, 0)?.toString() ?: ""
-            val trimmedBefore = before.trimEnd()
-            val atSentenceStart = trimmedBefore.isEmpty() ||
-                trimmedBefore.endsWith(".") ||
-                trimmedBefore.endsWith("।") ||
-                trimmedBefore.endsWith("?") ||
-                trimmedBefore.endsWith("!") ||
-                before.endsWith("\n")
-
-            val formatted = if (atSentenceStart && rawClean[0] in 'a'..'z') {
-                rawClean[0].uppercaseChar() + rawClean.substring(1)
-            } else {
-                rawClean
-            }
-
-            val startsWithPunct = formatted[0] in listOf('.', '।', ',', '?', '!', '\n')
-            val needLeadingSpace = !startsWithPunct &&
-                before.isNotEmpty() &&
-                !before.endsWith(" ") &&
-                !before.endsWith("\n")
-
-            val afterChar = after.firstOrNull()
-            val needTrailingSpace = afterChar != null &&
-                !afterChar.isWhitespace() &&
-                afterChar !in listOf('.', '।', ',', '?', '!', ')', ']', ':') &&
-                !formatted.endsWith(" ") &&
-                !formatted.endsWith("\n")
-
-            val outText = (if (needLeadingSpace) " " else "") + formatted + (if (needTrailingSpace) " " else "")
-            ic.commitText(outText, 1)
             lastCommittedLen = outText.length
 
             val cleanCommitted = formatted.trim().trimEnd('.', ',', '!', '?')
@@ -766,9 +1099,16 @@ class MedUktiImeService : InputMethodService() {
                     res.onSuccess { spokenText ->
                         if (spokenText.isEmpty()) {
                             if (shouldReplaceComposing) {
-                                mainHandler.post {
-                                    currentInputConnection?.setComposingText("", 1)
-                                    currentInputConnection?.finishComposingText()
+                                val fallbackPreview = currentComposingPreview.trim()
+                                if (fallbackPreview.isNotEmpty()) {
+                                    // Never silently wipe live speech to blank — commit the live preview instead!
+                                    commitTranscript(fallbackPreview, replaceComposing = true, utteranceId = item.id)
+                                } else {
+                                    mainHandler.post {
+                                        currentComposingPreview = ""
+                                        currentInputConnection?.setComposingText("", 1)
+                                        currentInputConnection?.finishComposingText()
+                                    }
                                 }
                             }
                             return@onSuccess
@@ -860,6 +1200,7 @@ class MedUktiImeService : InputMethodService() {
                                 val hasLiveSelection = (ic?.getSelectedText(0)?.length ?: 0) >= 2
                                 if (isListening.get() && pendingSegments.get() == 0 && !hasLiveSelection && liveInterimGen.get() == gen) {
                                     utteranceInterimActive.set(true)
+                                    currentComposingPreview = interim
                                     ic?.setComposingText(interim, 1)
                                 }
                             }

@@ -105,7 +105,7 @@ class LiveStreamClient(
             CloudAsrClient.buildDeepgramKeytermQuery(ctx)
         } else ""
         // smart_format=true already enables punctuation; omit numerals=true & language_hint to prevent HTTP 400 on multi
-        val url = "$base&encoding=$encParam&sample_rate=16000&channels=1&interim_results=true&smart_format=true&endpointing=400$keyterms"
+        val url = "$base&encoding=$encParam&sample_rate=16000&channels=1&interim_results=true&smart_format=true&endpointing=600$keyterms"
 
         val req = Request.Builder()
             .url(url)

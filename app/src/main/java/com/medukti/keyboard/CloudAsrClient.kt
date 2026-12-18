@@ -167,12 +167,13 @@ object CloudAsrClient {
         "Augmentin", "Azithromycin", "Doxycycline", "Meropenem", "Vancomycin",
         "Pantoprazole", "Rabeprazole", "Ondansetron", "Aceclofenac", "Paracetamol",
         "Prednisolone", "Pregabalin", "Nortriptyline", "Alprazolam", "Lorazepam",
-        "Lactulose", "Furosemide", "Lasix", "Spironolactone", "Diuretics", "Dextrose",
-        "Apixaban", "Enoxaparin", "Clopidogrel", "Atorvastatin", "Metoprolol",
-        "Amlodipine", "Telmisartan", "Empagliflozin", "Dapagliflozin", "Sitagliptin",
+        "Lactulose", "Furosemide", "Lasix", "Spironolactone", "Tolvaptan", "Thiamine",
+        "Albumin", "Terlipressin", "Potassium chloride", "Ringer's lactate", "Normal saline",
+        "Diuretics", "Dextrose", "Apixaban", "Enoxaparin", "Clopidogrel", "Atorvastatin",
+        "Metoprolol", "Amlodipine", "Telmisartan", "Empagliflozin", "Dapagliflozin",
         "Metformin", "Glimepiride", "Drotaverine", "SpO2", "ECG", "U wave", "T wave",
-        "hypokalemia", "hyperkalemia", "hyponatremia", "DKA", "COPD", "CKD", "CVA",
-        "dehydration", "sunken eyes", "skin turgor", "ascites", "scrub typhus"
+        "hypokalemia", "hyperkalemia", "hyponatremia", "hepatic encephalopathy",
+        "DKA", "COPD", "CKD", "CVA", "HRS-AKI", "ascites", "scrub typhus"
     )
 
     private val WHISPER_HALLUCINATIONS = listOf(
@@ -342,9 +343,9 @@ object CloudAsrClient {
     private fun buildWhisperPrompt(ctx: Context, isHinglish: Boolean = false): String {
         val customTerms = extractPersonalTerms(ctx, if (isHinglish) 10 else 20)
         return if (isHinglish) {
-            // Keep Hinglish prompt genuinely Hindi-first so Whisper never drifts into translating Hindi to English
-            val base = "Haan theek hai, main abhi ward round ke baad baat karta hoon. Patient ko bukhar, khujli, sujan, saans phoolna, pet dard aur kamzori hai. Budhe mareez ko CVA, diabetes, COPD, CKD ya scabies ki history hai. Tab., Inj., Cap., SpO2, BP, Ceftriaxone, Levocetirizine, Ivermectin, Permethrin, Metformin, Paracetamol."
-            if (customTerms.isEmpty()) base else "$base ${customTerms.joinToString(", ")}."
+            // Devanagari Hindi + English medical terms prompt so Whisper outputs clean mixed Hindi + English clinical spelling
+            val base = "हाँ ठीक है, सर हम Ringer's lactate या normal saline दे सकते हैं, 3% NS नहीं देंगे। Patient को hepatic encephalopathy, hypokalemia, hyponatremia, ascites, BP, SpO2, ECG, T-wave, U wave, Syp. Lactulose 15 ml BD, potassium chloride, Tolvaptan, thiamine injection, Ceftriaxone, Paracetamol, Alprazolam।"
+            if (customTerms.isEmpty()) base else "$base ${customTerms.joinToString(", ")}।"
         } else {
             val base = "Tab., Inj., Cap., SpO2, BP, CVA, COPD, CKD, Dyspnoea, Oedema, Scabies, Norwegian scabies, Crusted scabies, Circle of Hebra, Ceftriaxone, Levocetirizine, Ivermectin, Permethrin, Piperacillin, Tazobactam, Augmentin, Azithromycin, Empagliflozin, Dapagliflozin, Sitagliptin, Semaglutide, Apixaban, Sacubitril/valsartan, Metformin, Paracetamol."
             if (customTerms.isEmpty()) base else "${customTerms.joinToString(", ")}. $base"
@@ -659,15 +660,15 @@ object CloudAsrClient {
 
         val sysPrompt = buildString {
             if (isHinglish) {
-                append("STRICT RULE #1: NEVER translate genuine Hindi words into English—transliterate Hindi words into natural Romanized Hinglish (Example: 'मैं अभी घर जा रहा हूँ, patient को Ceftriaxone दे देना' -> 'Main abhi ghar ja raha hoon, patient ko Ceftriaxone de dena.'). ")
-                append("CRITICAL CLINICAL RULE #2: Whisper often writes spoken English medical, ECG, anatomy, and drug terms phonetically in Devanagari (e.g., आल्प्राजलाम -> Alprazolam, टी-वेब -> T-wave, यू वेव / UAB -> U wave, डायूरेटिक्स -> diuretics, डेक्सट्रोज़ -> dextrose, लैक्टुलोज़ -> lactulose, फ्यूरोसेमाइड -> Furosemide). ALWAYS restore any Devanagari-transliterated English clinical/drug/ECG term to its exact English medical spelling—NEVER output gibberish phonetic Romanization like 'aalprajlam', 'T-vab', or 'daasht riz'. ")
+                append("STRICT RULE #1 (DEVANAGARI HINDI + ENGLISH MEDICAL — NO TRANSLATION, NO ROMANIZATION): Keep ALL spoken Hindi words in natural, clean Devanagari script (e.g. 'Sir, हम Ringer's lactate दे सकते हैं या फिर 3% NS नहीं देंगे। Tolvaptan tablet दे सकते हैं या फिर बस normal saline से काम चलेगा।'). NEVER translate Hindi words into English, and NEVER Romanize Hindi words into Latin letters (no 'hum nahi denge', no 'we will not give'). ")
+                append("CRITICAL CLINICAL RULE #2: Write ALL spoken English words, medical/clinical terms, drugs, ECG terms, numbers, and units in exact English spelling—repairing ASR slips and Devanagari-transliterated English medical terms using clinical context (e.g. Sarah -> Sir, ringer lacted -> Ringer's lactate, 3% MS -> 3% NS, stall भारतन -> Tolvaptan, normal साला -> normal saline, Hepaticen kapadbati / hepatic incability -> hepatic encephalopathy, tdius -> TDS, sirup / sirap -> syrup, आल्प्राजलाम -> Alprazolam, टी-वेब -> T-wave, यू वेव / UAB -> U wave, डायूरेटिक्स -> diuretics, लैक्टुलोज़ -> Lactulose, थियामिन -> thiamine). ")
             } else {
                 append("You are an ultra-fast medical transcription polisher for an Indian doctor dictating clinical notes in Indian-accented English with medical and drug terms. ")
                 append("Format spoken vitals and lab values cleanly in standard Indian clinical shorthand (e.g. 'BP one thirty by eighty' -> 'BP 130/80 mmHg', 'pulse eighty eight' -> 'PR 88/min', 'SpO2 ninety eight percent on room air' -> 'SpO2 98% on RA', 'hemoglobin ten point two' -> 'Hb 10.2 g/dL'). ")
             }
             if (hasDual) {
                 append("DUAL-ASR FUSION: You are given TWO transcripts of the exact same spoken audio — Transcript A (Medical ASR, stronger on drug/anatomy/clinical terms) and Transcript B (General/Hindi ASR, stronger on natural conversational/Hindi phrasing; may contain a tiny repeated seam word where rolling audio chunks overlapped). ")
-                append("Reconcile them into ONE accurate, faithful transcript: pick the true medical/drug/anatomy spelling whenever either heard it accurately, cleanly deduplicate any repeated seam word, preserve every spoken clause once without duplicating sentences, and never invent unstated words. ")
+                append("Reconcile them into ONE complete, faithful transcript: pick the true medical/drug/anatomy spelling whenever either heard it accurately, NEVER drop any spoken clause, drug name, or lab value (like sodium 126 or Tolvaptan) that appeared in either transcript, cleanly deduplicate any repeated seam word, and never invent unstated words. ")
             }
             append("Fix punctuation, capitalization, and spelling while keeping spoken 'um' and 'uh' fillers as-is. ")
             append("Always end complete sentences with a period '.' or question mark '?'. Only omit a trailing period if the speaker stopped mid-clause before a preposition or verb (like 'planning to give him' or 'started on'), and use commas between drug/item lists instead of periods. ")
@@ -681,7 +682,11 @@ object CloudAsrClient {
             if (cleanTopic.isNotEmpty()) {
                 append("Prior sentence context (READ-ONLY for medical disambiguation — NEVER repeat, include, or rewrite any part of it in your output): '$cleanTopic'. ")
             }
-            append("If the input is unclear, return it unchanged—never ask for text or reply conversationally. Never output Devanagari, Korean, Japanese, or other foreign scripts. ")
+            if (isHinglish) {
+                append("If the input is unclear, return it unchanged—never ask for text or reply conversationally. Keep Devanagari for Hindi and English for medical/English words; never output Korean, Japanese, or unrelated foreign scripts. ")
+            } else {
+                append("If the input is unclear, return it unchanged—never ask for text or reply conversationally. Never output Devanagari, Korean, Japanese, or other foreign scripts. ")
+            }
             if (candidates.isNotEmpty()) {
                 append("Candidate Indian formulary/clinical terms that may match this audio: ${candidates.joinToString(", ")}. ")
             }
@@ -973,16 +978,16 @@ object CloudAsrClient {
         text = text.replace(Regex("(?i)\\bapparently\\s+already\\b"), "apparently alright")
         text = MedicalNormalizer.normalize(ctx, text, engine, llmPolished = llmPolished)
 
-        if (!Prefs.isIndicScriptEngine(engine)) {
+        if (engine == AsrEngineType.HINGLISH) {
+            // Preserve Devanagari Hindi + English Medical side-by-side; strip only unrelated foreign scripts
+            val mixedClean = text.replace(Regex("[^\\u0000-\\u024F\\u0900-\\u097F\\s.,?!:;/'\"()\\-+%°|।]+"), " ")
+                .replace(Regex("[ \t]{2,}"), " ").trim()
+            if (mixedClean.isEmpty()) return ""
+            text = capitalizeSentences(mixedClean)
+        } else if (!Prefs.isIndicScriptEngine(engine)) {
             val latinOnly = text.replace(Regex("[^\\u0000-\\u024F\\s.,?!:;/'\"()\\-+%°|]+"), " ")
                 .replace(Regex("[ \t]{2,}"), " ").trim()
-            if (latinOnly.isEmpty()) {
-                // If all 3 Groq LLMs were exhausted on Hinglish and Whisper returned Devanagari, preserve it instead of returning blank
-                if (engine == AsrEngineType.HINGLISH && text.any { it in '\u0900'..'\u097F' }) {
-                    return Normalizer.normalize(text.trim(), Normalizer.Form.NFC)
-                }
-                return ""
-            }
+            if (latinOnly.isEmpty()) return ""
             text = capitalizeSentences(latinOnly)
         }
 
@@ -1043,7 +1048,7 @@ object CloudAsrClient {
         val whisperLang = if (engine == AsrEngineType.HINGLISH) "hi" else "en"
         return whisperMicroPool.submit(Callable {
             try {
-                if (computeRms(rawSamples) < 0.0020f) return@Callable null
+                if (measureActiveRms(rawSamples) < 0.0012f) return@Callable null
                 val boosted = normalizeGain(rawSamples)
                 val audio = AudioEncoder.encode(ctx, boosted, preferCompact = !AudioEncoder.isFastUnmeteredWifi(ctx))
                 (callGroqWhisperModel(ctx, audio, STT_V3, language = whisperLang)
@@ -1075,7 +1080,9 @@ object CloudAsrClient {
         topicContext: String = ""
     ): Result<String> {
         val t0 = System.currentTimeMillis()
-        if (fullSamples.size < 3200 || computeRms(fullSamples) < 0.0020f) {
+        // 1. Await Deepgram live stream finalize FIRST so live speech is NEVER discarded by a soft-voice RMS check
+        val dgText = dgHandle?.awaitTranscript(1800L)?.trim().orEmpty()
+        if (dgText.isEmpty() && (fullSamples.size < 3200 || measureActiveRms(fullSamples) < 0.0012f)) {
             whisperFutures.forEach { it.cancel(true) }
             return Result.success("")
         }
@@ -1084,9 +1091,6 @@ object CloudAsrClient {
         if (tailSamples != null && tailSamples.size >= 4000) {
             submitWhisperMicroChunk(ctx, tailSamples, engine)?.let { allWhisperFutures.add(it) }
         }
-
-        // 1. Await Deepgram live stream finalize (~300-450 ms)
-        val dgText = dgHandle?.awaitTranscript(1800L)?.trim().orEmpty()
 
         // 2. Collect rolling Whisper micro-chunks (give up to 2.4 s after Deepgram finishes)
         val graceDeadline = System.currentTimeMillis() + if (dgText.isNotEmpty()) 2400L else 6000L
@@ -1151,7 +1155,7 @@ object CloudAsrClient {
 
     fun saveOfflineClipToRetry(ctx: Context, engine: AsrEngineType, samples: FloatArray): Boolean {
         return try {
-            if (samples.size < 3200 || computeRms(samples) < 0.0020f) return false
+            if (samples.size < 3200 || measureActiveRms(samples) < 0.0012f) return false
             val boosted = normalizeGain(samples)
             val encoded = AudioEncoder.encode(ctx, boosted, preferCompact = true)
             RetryQueueManager.enqueue(ctx, engine, encoded) > 0
@@ -1185,7 +1189,7 @@ object CloudAsrClient {
     ): Result<String> {
         var encodedAudio: EncodedAudio? = null
         return try {
-            if (samples.size < 3200 || computeRms(samples) < 0.0020f) return Result.success("")
+            if (samples.size < 3200 || measureActiveRms(samples) < 0.0012f) return Result.success("")
             val boosted = normalizeGain(samples)
             val audio = AudioEncoder.encode(ctx, boosted)
             encodedAudio = audio

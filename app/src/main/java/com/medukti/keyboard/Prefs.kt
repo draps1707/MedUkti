@@ -7,7 +7,7 @@ import org.json.JSONObject
 enum class AsrEngineType(val label: String, val badge: String) {
     ODIA("ଓ — Odia (Scribe v3 + Deepgram Backup)", "ଓ"),
     MEDICAL("🩺 — Medical / English (Pipelined Dual-Engine: Deepgram + Groq)", "🩺"),
-    HINGLISH("हin — Hinglish + Medical (Pipelined Dual-Engine: Deepgram + Groq)", "हin"),
+    HINGLISH("हin — Hindi (देवनागरी) + English Medical (Pipelined Dual-Engine)", "हin"),
 }
 
 object Prefs {
@@ -22,6 +22,14 @@ object Prefs {
     private const val KEY_VOICE_MACROS = "voice_macros_v1"
     private const val KEY_MACROS_V11_MERGED = "macros_v11_merged"
     private const val KEY_DICTATION_HISTORY = "dictation_history_v1"
+    private const val KEY_CLIPBOARD_ITEMS = "clipboard_items_v1"
+
+    data class ClipboardEntry(
+        val id: String,
+        val text: String,
+        val pinned: Boolean,
+        val timestamp: Long
+    )
 
     private const val DEFAULT_VOICE_MACROS =
         "normal exam = CVS: S1 S2 heard, no murmur. RS: B/L NVBS, no added sounds. P/A: Soft, non-tender, no organomegaly. CNS: Conscious, oriented, no focal neurological deficit.\n" +
@@ -256,5 +264,93 @@ object Prefs {
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    fun getClipboardItems(ctx: Context): List<ClipboardEntry> {
+        val raw = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+            .getString(KEY_CLIPBOARD_ITEMS, "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            val out = ArrayList<ClipboardEntry>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "").trim()
+                val text = obj.optString("text", "")
+                if (id.isNotEmpty() && text.isNotBlank()) {
+                    out.add(
+                        ClipboardEntry(
+                            id = id,
+                            text = text,
+                            pinned = obj.optBoolean("pinned", false),
+                            timestamp = obj.optLong("ts", 0L)
+                        )
+                    )
+                }
+            }
+            out.sortedWith(compareByDescending<ClipboardEntry> { it.pinned }.thenByDescending { it.timestamp })
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun saveClipboardItems(ctx: Context, items: List<ClipboardEntry>) {
+        val arr = JSONArray()
+        for (item in items) {
+            arr.put(
+                JSONObject()
+                    .put("id", item.id)
+                    .put("text", item.text)
+                    .put("pinned", item.pinned)
+                    .put("ts", item.timestamp)
+            )
+        }
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+            .putString(KEY_CLIPBOARD_ITEMS, arr.toString())
+            .apply()
+    }
+
+    fun addClipboardItem(ctx: Context, rawText: String) {
+        val clean = rawText.trim()
+        if (clean.isEmpty()) return
+        val cappedText = if (clean.length > 4000) clean.take(4000) else clean
+        val existing = getClipboardItems(ctx).toMutableList()
+        val prev = existing.firstOrNull { it.text == cappedText }
+        val now = System.currentTimeMillis()
+        if (prev != null) {
+            existing.removeAll { it.id == prev.id }
+            existing.add(0, prev.copy(timestamp = now))
+        } else {
+            existing.add(
+                0,
+                ClipboardEntry(
+                    id = "${now}_${existing.size}",
+                    text = cappedText,
+                    pinned = false,
+                    timestamp = now
+                )
+            )
+        }
+        val pinned = existing.filter { it.pinned }.sortedByDescending { it.timestamp }.take(20)
+        val unpinned = existing.filter { !it.pinned }.sortedByDescending { it.timestamp }.take(35)
+        saveClipboardItems(ctx, pinned + unpinned)
+    }
+
+    fun togglePinClipboardItem(ctx: Context, id: String) {
+        val updated = getClipboardItems(ctx).map {
+            if (it.id == id) it.copy(pinned = !it.pinned) else it
+        }
+        saveClipboardItems(ctx, updated)
+    }
+
+    fun deleteClipboardItem(ctx: Context, id: String) {
+        val updated = getClipboardItems(ctx).filterNot { it.id == id }
+        saveClipboardItems(ctx, updated)
+    }
+
+    fun clearUnpinnedClipboardItems(ctx: Context): Int {
+        val all = getClipboardItems(ctx)
+        val kept = all.filter { it.pinned }
+        saveClipboardItems(ctx, kept)
+        return (all.size - kept.size).coerceAtLeast(0)
     }
 }
