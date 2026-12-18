@@ -45,6 +45,9 @@ object CloudAsrClient {
     @Volatile
     var lastPipelineTag: String = ""
 
+    @Volatile
+    internal var lastDeepgramError: String = ""
+
     // Dedicated 2-thread daemon pool for parallel Dual-Engine ASR (Deepgram nova-3-medical + Groq Whisper)
     private val dualAsrPool = Executors.newFixedThreadPool(2) { r ->
         Thread(r, "MedUkti-DualASR").apply { isDaemon = true }
@@ -160,23 +163,16 @@ object CloudAsrClient {
     )
 
     private val CORE_DEEPGRAM_KEYTERMS = listOf(
-        "Ceftriaxone", "Levocetirizine", "Ivermectin", "Permethrin", "Piperacillin",
-        "Tazobactam", "Augmentin", "Azithromycin", "Clarithromycin", "Cefixime",
-        "Doxycycline", "Meropenem", "Vancomycin", "Pantoprazole", "Rabeprazole",
-        "Ondansetron", "Aceclofenac", "Paracetamol", "Serratiopeptidase", "Deflazacort",
-        "Prednisolone", "Pregabalin", "Nortriptyline", "Oxymetazoline", "Tranexamic acid",
+        "Ceftriaxone", "Levocetirizine", "Ivermectin", "Piperacillin", "Tazobactam",
+        "Augmentin", "Azithromycin", "Doxycycline", "Meropenem", "Vancomycin",
+        "Pantoprazole", "Rabeprazole", "Ondansetron", "Aceclofenac", "Paracetamol",
+        "Prednisolone", "Pregabalin", "Nortriptyline", "Alprazolam", "Lorazepam",
+        "Lactulose", "Furosemide", "Lasix", "Spironolactone", "Diuretics", "Dextrose",
         "Apixaban", "Enoxaparin", "Clopidogrel", "Atorvastatin", "Metoprolol",
-        "Amlodipine", "Telmisartan", "Furosemide", "Spironolactone", "Sacubitril",
-        "Empagliflozin", "Dapagliflozin", "Sitagliptin", "Semaglutide", "Metformin",
-        "Glimepiride", "Donepezil", "Primaquine", "Drotaverine", "Kiesselbach's plexus",
-        "Little's area", "neuropathic pain", "prophylaxis", "atrial fibrillation",
-        "Norwegian scabies", "Circle of Hebra", "SpO2", "GFR", "CVA", "COPD", "CKD",
-        "some dehydration", "severe dehydration", "sunken eyes", "skin turgor", "ORS",
-        "JVP", "locomotor brachialis", "pallor", "icterus", "cyanosis", "clubbing",
-        "lymphadenopathy", "pedal edema", "hepatosplenomegaly", "crepitations", "rhonchi",
-        "bronchial breath sounds", "parapneumonic effusion", "pleural effusion", "ascites",
-        "hyponatremia", "hyperkalemia", "DKA", "scrub typhus", "leptospirosis",
-        "krait bite", "angle-closure glaucoma", "Guillain-Barre syndrome", "myasthenia gravis"
+        "Amlodipine", "Telmisartan", "Empagliflozin", "Dapagliflozin", "Sitagliptin",
+        "Metformin", "Glimepiride", "Drotaverine", "SpO2", "ECG", "U wave", "T wave",
+        "hypokalemia", "hyperkalemia", "hyponatremia", "DKA", "COPD", "CKD", "CVA",
+        "dehydration", "sunken eyes", "skin turgor", "ascites", "scrub typhus"
     )
 
     private val WHISPER_HALLUCINATIONS = listOf(
@@ -427,7 +423,7 @@ object CloudAsrClient {
             if (clean.length in 2..32) merged.add(clean)
         }
         for (t in CORE_DEEPGRAM_KEYTERMS) {
-            if (merged.size >= 100) break
+            if (merged.size >= 70) break
             merged.add(t)
         }
         if (merged.isEmpty()) return ""
@@ -453,25 +449,36 @@ object CloudAsrClient {
         val apiKey = Prefs.getDeepgramKey(ctx)
         if (apiKey.isBlank()) return null
 
+        // smart_format=true already enables punctuation; omit numerals=true & language_hint on multi
+        // because Deepgram rejects numerals=true/unsupported hints on Hindi/multi with HTTP 400.
         val baseEndpoint = when (engine) {
-            AsrEngineType.MEDICAL -> "https://api.deepgram.com/v1/listen?model=nova-3-medical&language=en-IN&smart_format=true&punctuate=true&numerals=true"
-            AsrEngineType.HINGLISH -> "https://api.deepgram.com/v1/listen?model=nova-3-medical&language=multi&smart_format=true&punctuate=true&numerals=true"
-            AsrEngineType.ODIA -> "https://api.deepgram.com/v1/listen?model=nova-3&language=or&smart_format=true&punctuate=true"
+            AsrEngineType.MEDICAL -> "https://api.deepgram.com/v1/listen?model=nova-3-medical&language=en-IN&smart_format=true"
+            AsrEngineType.HINGLISH -> "https://api.deepgram.com/v1/listen?model=nova-3-medical&language=multi&smart_format=true"
+            AsrEngineType.ODIA -> "https://api.deepgram.com/v1/listen?model=nova-3&language=or&smart_format=true"
         }
-        val hintQuery = if (engine == AsrEngineType.HINGLISH) "&language_hint=hi&language_hint=en" else ""
         val keytermQuery = if (engine != AsrEngineType.ODIA) buildDeepgramKeytermQuery(ctx) else ""
-        var (code, body) = executeDeepgramRequest(apiKey, baseEndpoint + hintQuery + keytermQuery, audio)
-        if (code == 400 && (hintQuery.isNotEmpty() || keytermQuery.isNotEmpty())) {
-            val retry = executeDeepgramRequest(apiKey, baseEndpoint + keytermQuery, audio)
-            code = retry.first
-            body = retry.second
-        }
+        var (code, body) = executeDeepgramRequest(apiKey, baseEndpoint + keytermQuery, audio)
         if (code == 400 && keytermQuery.isNotEmpty()) {
             val retry = executeDeepgramRequest(apiKey, baseEndpoint, audio)
             code = retry.first
             body = retry.second
         }
-        if (code !in 200..299) return null
+        if ((code == 400 || code == 404 || code == 422) && engine == AsrEngineType.HINGLISH) {
+            val fallback = "https://api.deepgram.com/v1/listen?model=nova-3&language=multi&smart_format=true"
+            val retry = executeDeepgramRequest(apiKey, fallback + keytermQuery, audio)
+            code = retry.first
+            body = retry.second
+            if (code == 400 && keytermQuery.isNotEmpty()) {
+                val retry2 = executeDeepgramRequest(apiKey, fallback, audio)
+                code = retry2.first
+                body = retry2.second
+            }
+        }
+        if (code !in 200..299) {
+            lastDeepgramError = "DG$code"
+            return null
+        }
+        lastDeepgramError = ""
         val root = JSONObject(body)
         val channels = root.optJSONObject("results")?.optJSONArray("channels") ?: return ""
         if (channels.length() == 0) return ""
@@ -652,9 +659,8 @@ object CloudAsrClient {
 
         val sysPrompt = buildString {
             if (isHinglish) {
-                append("STRICT RULE #1: NEVER translate Hindi words into English. ")
-                append("Your ONLY job for Hindi speech is to transliterate Devanagari/Hindi script into natural Romanized Hinglish while preserving EVERY Hindi word as Hindi in Latin letters (Example: 'मैं अभी घर जा रहा हूँ, patient को Ceftriaxone दे देना' -> 'Main abhi ghar ja raha hoon, patient ko Ceftriaxone de dena.'). ")
-                append("Keep English/medical/drug terms in crisp English. ")
+                append("STRICT RULE #1: NEVER translate genuine Hindi words into English—transliterate Hindi words into natural Romanized Hinglish (Example: 'मैं अभी घर जा रहा हूँ, patient को Ceftriaxone दे देना' -> 'Main abhi ghar ja raha hoon, patient ko Ceftriaxone de dena.'). ")
+                append("CRITICAL CLINICAL RULE #2: Whisper often writes spoken English medical, ECG, anatomy, and drug terms phonetically in Devanagari (e.g., आल्प्राजलाम -> Alprazolam, टी-वेब -> T-wave, यू वेव / UAB -> U wave, डायूरेटिक्स -> diuretics, डेक्सट्रोज़ -> dextrose, लैक्टुलोज़ -> lactulose, फ्यूरोसेमाइड -> Furosemide). ALWAYS restore any Devanagari-transliterated English clinical/drug/ECG term to its exact English medical spelling—NEVER output gibberish phonetic Romanization like 'aalprajlam', 'T-vab', or 'daasht riz'. ")
             } else {
                 append("You are an ultra-fast medical transcription polisher for an Indian doctor dictating clinical notes in Indian-accented English with medical and drug terms. ")
                 append("Format spoken vitals and lab values cleanly in standard Indian clinical shorthand (e.g. 'BP one thirty by eighty' -> 'BP 130/80 mmHg', 'pulse eighty eight' -> 'PR 88/min', 'SpO2 ninety eight percent on room air' -> 'SpO2 98% on RA', 'hemoglobin ten point two' -> 'Hb 10.2 g/dL'). ")
@@ -818,7 +824,8 @@ object CloudAsrClient {
         }
         val (polished, llmTag) = callGroqPolish(ctx, primary, isHinglish = false, secondaryRawText = secondary, topicContext = topicContext)
         val sec = String.format("%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
-        lastPipelineTag = "Batch:$sttTag(${audio.codecLabel}) -> $llmTag ($sec)"
+        val dgNote = if (sttTag == "W3" && lastDeepgramError.isNotEmpty()) "/$lastDeepgramError" else ""
+        lastPipelineTag = "Batch:$sttTag$dgNote(${audio.codecLabel}) -> $llmTag ($sec)"
         return polished to !llmTag.startsWith("RAW")
     }
 
@@ -847,7 +854,8 @@ object CloudAsrClient {
         }
         val (polished, llmTag) = callGroqPolish(ctx, primary, isHinglish = true, secondaryRawText = secondary, topicContext = topicContext)
         val sec = String.format("%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
-        lastPipelineTag = "Batch:$sttTag(${audio.codecLabel}) -> $llmTag ($sec)"
+        val dgNote = if (sttTag == "W3" && lastDeepgramError.isNotEmpty()) "/$lastDeepgramError" else ""
+        lastPipelineTag = "Batch:$sttTag$dgNote(${audio.codecLabel}) -> $llmTag ($sec)"
         return polished to !llmTag.startsWith("RAW")
     }
 

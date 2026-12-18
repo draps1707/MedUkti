@@ -62,9 +62,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         val verName = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "11.2.1"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "11.3.0"
         } catch (_: Exception) {
-            "11.2.1"
+            "11.3.0"
         }
         findViewById<TextView>(R.id.tvVersionSubtitle).text = "v$verName • Medical, Hinglish & Odia"
 

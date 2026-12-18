@@ -90,14 +90,22 @@ class LiveStreamClient(
         opusEncoder = encoder
         isOpusActive = (encoder != null)
 
+        val useBareFallback = sessionWsUsePlainNova3.get()
         val base = when (engine) {
             AsrEngineType.MEDICAL -> "wss://api.deepgram.com/v1/listen?model=nova-3-medical&language=en-IN"
-            AsrEngineType.HINGLISH -> "wss://api.deepgram.com/v1/listen?model=nova-3-medical&language=multi&language_hint=hi&language_hint=en"
+            AsrEngineType.HINGLISH -> if (useBareFallback) {
+                "wss://api.deepgram.com/v1/listen?model=nova-3&language=multi"
+            } else {
+                "wss://api.deepgram.com/v1/listen?model=nova-3-medical&language=multi"
+            }
             AsrEngineType.ODIA -> "wss://api.deepgram.com/v1/listen?model=nova-3&language=or"
         }
         val encParam = if (isOpusActive) "opus" else "linear16"
-        val keyterms = if (engine != AsrEngineType.ODIA) CloudAsrClient.buildDeepgramKeytermQuery(ctx) else ""
-        val url = "$base&encoding=$encParam&sample_rate=16000&channels=1&interim_results=true&smart_format=true&punctuate=true&numerals=true&endpointing=400$keyterms"
+        val keyterms = if (engine != AsrEngineType.ODIA && !sessionWsSkipKeyterms.get()) {
+            CloudAsrClient.buildDeepgramKeytermQuery(ctx)
+        } else ""
+        // smart_format=true already enables punctuation; omit numerals=true & language_hint to prevent HTTP 400 on multi
+        val url = "$base&encoding=$encParam&sample_rate=16000&channels=1&interim_results=true&smart_format=true&endpointing=400$keyterms"
 
         val req = Request.Builder()
             .url(url)
@@ -107,6 +115,7 @@ class LiveStreamClient(
         webSocket = sharedClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 isOpen.set(true)
+                CloudAsrClient.lastDeepgramError = ""
                 lastKeepAliveMs = System.currentTimeMillis()
             }
 
@@ -152,8 +161,18 @@ class LiveStreamClient(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 isOpen.set(false)
-                if (isOpusActive && !receivedAnyMessage.get() && (response?.code == 400 || response?.code == 422)) {
-                    sessionOpusAllowed.set(false)
+                val code = response?.code ?: 0
+                if (code > 0) {
+                    CloudAsrClient.lastDeepgramError = "WS$code"
+                }
+                if (!receivedAnyMessage.get() && (code == 400 || code == 404 || code == 422)) {
+                    if (isOpusActive) {
+                        sessionOpusAllowed.set(false)
+                    } else if (!sessionWsSkipKeyterms.get()) {
+                        sessionWsSkipKeyterms.set(true)
+                    } else if (engine == AsrEngineType.HINGLISH) {
+                        sessionWsUsePlainNova3.set(true)
+                    }
                 }
                 releaseAllPending()
                 if (!isClosed.getAndSet(true)) {
@@ -290,6 +309,8 @@ class LiveStreamClient(
 
     companion object {
         private val sessionOpusAllowed = AtomicBoolean(true)
+        private val sessionWsSkipKeyterms = AtomicBoolean(false)
+        private val sessionWsUsePlainNova3 = AtomicBoolean(false)
 
         private val sharedClient: OkHttpClient by lazy {
             CloudAsrClient.httpClient.newBuilder()
