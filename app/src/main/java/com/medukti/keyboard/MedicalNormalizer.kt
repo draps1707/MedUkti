@@ -7,9 +7,6 @@ object MedicalNormalizer {
 
     private val singleWordMap = HashMap<String, String>()
     private val multiWordRules = ArrayList<Pair<Regex, String>>()
-    private val multiWordTerms = LinkedHashSet<String>()
-    private val fuzzyBuckets = HashMap<Char, ArrayList<Pair<String, String>>>()
-    private val skeletonMap = HashMap<String, String>()
     private val coreSkeletonMap = HashMap<String, String>()
     private val drugTermsLower = HashSet<String>()
 
@@ -484,14 +481,11 @@ object MedicalNormalizer {
             for ((k, v) in PHONETIC_AND_SPELLING_BRIDGES) {
                 if (' ' in k) {
                     multiWordRules.add(Regex("\\b${Regex.escape(k)}\\b", RegexOption.IGNORE_CASE) to Regex.escapeReplacement(v))
-                    multiWordTerms.add(v)
                 } else {
                     singleWordMap[k] = v
                 }
             }
             val coreSkeletons = HashMap<String, String>()
-            val extraSkelCounts = HashMap<String, Int>()
-            val extraSkelTerm = HashMap<String, String>()
             // Layer 1: 100% of core_drugs.txt into coreSkeletons (no line cap)
             try {
                 ctx.assets.open("core_drugs.txt").bufferedReader().useLines { lines ->
@@ -502,11 +496,9 @@ object MedicalNormalizer {
                             drugTermsLower.add(lower)
                             if (' ' in lower) {
                                 multiWordRules.add(Regex("\\b${Regex.escape(lower)}\\b", RegexOption.IGNORE_CASE) to Regex.escapeReplacement(term))
-                                multiWordTerms.add(term)
                             } else {
                                 singleWordMap.putIfAbsent(lower, term)
                                 if (lower.length >= 7) {
-                                    fuzzyBuckets.getOrPut(lower[0]) { ArrayList() }.add(lower to term)
                                     val sk = englishSkeleton(lower)
                                     if (sk.length >= 4) {
                                         coreSkeletons.putIfAbsent(sk, term)
@@ -530,36 +522,21 @@ object MedicalNormalizer {
                         if (lower.length >= 2 && lower !in PROTECTED_WORDS && lower.all { it.code < 128 }) {
                             if (' ' in lower) {
                                 multiWordRules.add(Regex("\\b${Regex.escape(lower)}\\b", RegexOption.IGNORE_CASE) to Regex.escapeReplacement(term))
-                                multiWordTerms.add(term)
                             } else {
                                 if (lineNo <= 3000 || !(term.length >= 6 && term.all { it.isUpperCase() })) {
                                     singleWordMap.putIfAbsent(lower, term)
                                 }
-                                if (lower.length >= 8) {
-                                    fuzzyBuckets.getOrPut(lower[0]) { ArrayList() }.add(lower to term)
-                                }
-                                if (lower.length >= 7) {
+                                if (lineNo <= 3000 && lower.length >= 7) {
                                     val sk = englishSkeleton(lower)
                                     if (sk.length >= 4) {
-                                        if (lineNo <= 3000) {
-                                            coreSkeletons.putIfAbsent(sk, term)
-                                        } else if (sk.length >= 5) {
-                                            extraSkelCounts[sk] = (extraSkelCounts[sk] ?: 0) + 1
-                                            extraSkelTerm[sk] = term
-                                        }
+                                        coreSkeletons.putIfAbsent(sk, term)
                                     }
                                 }
                             }
                         }
                     }
                 }
-                for ((sk, cnt) in extraSkelCounts) {
-                    if (cnt == 1) {
-                        skeletonMap[sk] = extraSkelTerm[sk]!!
-                    }
-                }
                 coreSkeletonMap.putAll(coreSkeletons)
-                skeletonMap.putAll(coreSkeletons)
             } catch (_: Exception) {
             }
             loaded = true
@@ -582,28 +559,6 @@ object MedicalNormalizer {
             if (rowMin > maxDist) return maxDist + 1
         }
         return dp[b.length]
-    }
-
-    private fun fuzzyLookup(lowerWord: String): String? {
-        if (lowerWord.length < 8 || lowerWord in PROTECTED_WORDS) return null
-        val firstChar = lowerWord[0]
-        var bestTerm: String? = null
-        var bestDist = 2
-        var tie = false
-
-        val bucket = fuzzyBuckets[firstChar] ?: return null
-        for ((candLower, candCanonical) in bucket) {
-            if (abs(candLower.length - lowerWord.length) > 1) continue
-            val d = levenshtein(lowerWord, candLower, 1)
-            if (d < bestDist) {
-                bestDist = d
-                bestTerm = candCanonical
-                tie = false
-            } else if (d == bestDist && d <= 1 && bestTerm != candCanonical) {
-                tie = true
-            }
-        }
-        return if (!tie && bestDist <= 1) bestTerm else null
     }
 
     private fun mapOdiaWordWithSuffix(word: String): String {
@@ -942,34 +897,6 @@ object MedicalNormalizer {
         return if (sameFirst || common * 2 >= bestLow.toSet().size) best else null
     }
 
-    fun searchDictionary(ctx: Context, query: String): List<String> {
-        init(ctx)
-        val q = query.trim().lowercase()
-        if (q.length < 2) return emptyList()
-        val hits = LinkedHashSet<String>()
-        singleWordMap[q]?.let { hits.add(it) }
-        for (phrase in multiWordTerms) {
-            if (phrase.lowercase() == q) {
-                hits.add(phrase)
-            }
-        }
-        for ((k, v) in singleWordMap) {
-            if (k.startsWith(q)) {
-                hits.add(v)
-                if (hits.size >= 8) break
-            }
-        }
-        if (hits.size < 8) {
-            for (phrase in multiWordTerms) {
-                if (phrase.lowercase().contains(q)) {
-                    hits.add(phrase)
-                    if (hits.size >= 8) break
-                }
-            }
-        }
-        return hits.take(8)
-    }
-
     fun findCandidateHints(ctx: Context, rawText: String): List<String> {
         init(ctx)
         if (rawText.isBlank()) return emptyList()
@@ -1006,87 +933,6 @@ object MedicalNormalizer {
         return hints.take(15)
     }
 
-    fun isKnownMedicalWord(lowerWord: String): Boolean =
-        lowerWord !in PROTECTED_WORDS && (singleWordMap.containsKey(lowerWord) || fuzzyLookup(lowerWord) != null)
-
-    fun mergeParakeetAndMedAsr(ctx: Context, parakeetRaw: String, medAsrRaw: String): String {
-        init(ctx)
-        val pTrim = parakeetRaw.trim()
-        val mTrim = medAsrRaw.trim()
-        if (pTrim.isEmpty()) return mTrim
-        if (mTrim.isEmpty()) return pTrim
-
-        val medTokens = mTrim.split(Regex("\\s+")).map { it.trimEnd('.', ',', ';', ':', '?', '!') }
-        val medTerms = ArrayList<String>()
-        var mi = 0
-        while (mi < medTokens.size) {
-            val w1 = medTokens[mi].lowercase()
-            if (mi + 1 < medTokens.size) {
-                val w2 = medTokens[mi + 1].lowercase()
-                val joined = w1 + w2
-                val hit2 = singleWordMap[joined] ?: (if (joined.length >= 8) fuzzyLookup(joined) else null)
-                if (hit2 != null && w1 !in PROTECTED_WORDS && w2 !in PROTECTED_WORDS) {
-                    medTerms.add(hit2)
-                    mi += 2
-                    continue
-                }
-            }
-            val hit1 = if (w1.length >= 5 && w1 !in PROTECTED_WORDS) {
-                singleWordMap[w1] ?: (if (w1.length >= 8) fuzzyLookup(w1) else null)
-            } else null
-            if (hit1 != null) medTerms.add(hit1)
-            mi++
-        }
-
-        if (medTerms.isEmpty()) return pTrim
-
-        val pWords = pTrim.split(Regex("\\s+")).toMutableList()
-        val pLowerAll = pTrim.lowercase()
-
-        for (term in medTerms) {
-            if (term.lowercase() in pLowerAll) continue
-            val targetSkel = englishSkeleton(term)
-            if (targetSkel.length < 4) continue
-
-            var bestIdx = -1
-            var bestSpan = 1
-            val maxAllowed = if (targetSkel.length >= 6) 2 else 1
-            var bestDist = maxAllowed + 1
-
-            for (i in pWords.indices) {
-                for (span in 1..3) {
-                    if (i + span > pWords.size) break
-                    val slice = pWords.subList(i, i + span).map { it.trimEnd('.', ',', ';', ':', '?', '!') }
-                    if (slice.any { it.lowercase() in PROTECTED_WORDS || it.any(Char::isDigit) }) continue
-                    if (span == 1 && isKnownMedicalWord(slice[0].lowercase())) continue
-                    val joined = slice.joinToString("")
-                    if (joined.length < 4) continue
-                    val sk = englishSkeleton(joined)
-                    val d = levenshtein(sk, targetSkel, maxAllowed)
-                    if (d < bestDist) {
-                        bestDist = d
-                        bestIdx = i
-                        bestSpan = span
-                    }
-                }
-            }
-
-            if (bestIdx >= 0) {
-                val lastRaw = pWords[bestIdx + bestSpan - 1]
-                val lastClean = lastRaw.trimEnd('.', ',', ';', ':', '?', '!')
-                val punct = lastRaw.substring(lastClean.length)
-                pWords[bestIdx] = term + punct
-                for (r in 1 until bestSpan) {
-                    pWords.removeAt(bestIdx + 1)
-                }
-            }
-        }
-
-        return pWords.joinToString(" ")
-    }
-
-    private val BROKEN_ODIA_MATRA = Regex("(?<=[\\s^])[\\u0B3E-\\u0B4C\\u0B56\\u0B57]|([\\u0B3E-\\u0B4C\\u0B56\\u0B57])\\1+")
-
     fun cleanBrokenOdiaMatras(text: String): String {
         return text
             // Remove stray Devanagari leaks (e.g. हम्म, कथू)
@@ -1107,46 +953,4 @@ object MedicalNormalizer {
             .trim()
     }
 
-    fun mergeOdiaIndicAndSraVaani(indicRaw: String, sravaaniRaw: String): String {
-        val iClean = cleanBrokenOdiaMatras(indicRaw)
-        val sClean = cleanBrokenOdiaMatras(sravaaniRaw)
-        if (iClean.isEmpty()) return sClean
-        if (sClean.isEmpty()) return iClean
-
-        val iWords = iClean.split(Regex("\\s+")).toMutableList()
-        val sWords = sClean.split(Regex("\\s+"))
-
-        // If SraVaani has English/Latin words (e.g. "slip", "back"), prefer them over Odia transliterations
-        val sEnglish = sWords.filter { it.any { c -> c in 'a'..'z' || c in 'A'..'Z' } }
-        for (eng in sEnglish) {
-            val engSk = englishSkeleton(eng.trimEnd('.', ',', '?', '!'))
-            if (engSk.length < 2) continue
-            for (idx in iWords.indices) {
-                val w = iWords[idx]
-                if (w.any { it in '\u0B00'..'\u0B7F' }) {
-                    val oSk = odiaSkeleton(w)
-                    if (oSk == engSk || (engSk.length >= 3 && levenshtein(oSk, engSk, 1) <= 1)) {
-                        iWords[idx] = eng
-                        break
-                    }
-                }
-            }
-        }
-
-        // Replace broken/single-char Odia fragments with aligned SraVaani word if length ratio matches
-        val ratio = sWords.size.toDouble() / iWords.size.coerceAtLeast(1)
-        for (idx in iWords.indices) {
-            val w = iWords[idx]
-            val hasBroken = BROKEN_ODIA_MATRA.containsMatchIn(w) || (w.length == 1 && w[0] in '\u0B00'..'\u0B7F' && w !in setOf("ଓ", "ଏ", "ଆ", "ଇ", "ଉ"))
-            if (hasBroken) {
-                val sIdx = (idx * ratio).toInt().coerceIn(0, sWords.lastIndex)
-                val cand = sWords[sIdx]
-                if (cand.length >= 2) {
-                    iWords[idx] = cand
-                }
-            }
-        }
-
-        return iWords.joinToString(" ").replace(Regex("[ \\t]{2,}"), " ").trim()
-    }
 }

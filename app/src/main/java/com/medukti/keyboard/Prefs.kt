@@ -6,8 +6,8 @@ import org.json.JSONObject
 
 enum class AsrEngineType(val label: String, val badge: String) {
     ODIA("ଓ — Odia (Scribe v3 + Deepgram Backup)", "ଓ"),
-    MEDICAL("🩺 — Medical / English (Dual-Engine: Deepgram Medical + Groq)", "🩺"),
-    HINGLISH("हin — Hinglish + Medical (Dual-Engine: Deepgram Medical + Groq)", "हin"),
+    MEDICAL("🩺 — Medical / English (Pipelined Dual-Engine: Deepgram + Groq)", "🩺"),
+    HINGLISH("हin — Hinglish + Medical (Pipelined Dual-Engine: Deepgram + Groq)", "हin"),
 }
 
 object Prefs {
@@ -17,18 +17,19 @@ object Prefs {
     private const val KEY_DEEPGRAM_KEY = "deepgram_api_key"
     private const val KEY_ELEVENLABS_KEY = "elevenlabs_api_key"
     private const val KEY_AUTO_LISTEN = "auto_listen_ime"
-    private const val KEY_USE_BT_MIC = "use_bt_headset_mic"
-    private const val KEY_PER_APP_MODE = "per_app_mode_memory"
-    private const val KEY_LIVE_STREAM = "live_stream_mode"
     private const val KEY_APP_ENGINE_MAP = "app_engine_map_v1"
     private const val KEY_PERSONAL_DICT = "personal_dictionary"
     private const val KEY_VOICE_MACROS = "voice_macros_v1"
+    private const val KEY_MACROS_V11_MERGED = "macros_v11_merged"
     private const val KEY_DICTATION_HISTORY = "dictation_history_v1"
 
     private const val DEFAULT_VOICE_MACROS =
         "normal exam = CVS: S1 S2 heard, no murmur. RS: B/L NVBS, no added sounds. P/A: Soft, non-tender, no organomegaly. CNS: Conscious, oriented, no focal neurological deficit.\n" +
         "vitals = Temp: Afebrile | PR: /min | BP: / mmHg | RR: /min | SpO2: % on RA | GRBS: mg/dL\n" +
-        "discharge advice = Plenty of oral fluids and adequate rest. Review in OPD after 5 days or earlier SOS if red-flag symptoms appear."
+        "discharge advice = Plenty of oral fluids and adequate rest. Review in OPD after 5 days or earlier SOS if red-flag symptoms appear.\n" +
+        "ward round = Subjective:\\nVitals: BP / mmHg | PR /min | SpO2 % RA | Temp °F\\nExam:\\nPlan:\n" +
+        "history = C/O:\\nHOPI:\\nPast History (DM/HTN/TB/Asthma/CAD):\\nDrug/Allergy History:\n" +
+        "soap = S:\\nO:\\nA:\\nP:"
 
     private fun parseEngine(raw: String?): AsrEngineType = when (raw) {
         "ODIA", "GEMINI_ODIA" -> AsrEngineType.ODIA
@@ -49,15 +50,6 @@ object Prefs {
     fun setEngine(ctx: Context, engine: AsrEngineType) {
         ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
             .putString(KEY_ENGINE, engine.name)
-            .apply()
-    }
-
-    fun isPerAppMode(ctx: Context): Boolean =
-        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean(KEY_PER_APP_MODE, true)
-
-    fun setPerAppMode(ctx: Context, enabled: Boolean) {
-        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
-            .putBoolean(KEY_PER_APP_MODE, enabled)
             .apply()
     }
 
@@ -82,21 +74,11 @@ object Prefs {
             JSONObject()
         }
         obj.put(packageName, engine.name)
-        // Keep map compact (cap at 60 apps)
         if (obj.length() > 60) {
             val firstKey = obj.keys().next()
             if (firstKey != packageName) obj.remove(firstKey)
         }
         prefs.edit().putString(KEY_APP_ENGINE_MAP, obj.toString()).apply()
-    }
-
-    fun isLiveStream(ctx: Context): Boolean =
-        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean(KEY_LIVE_STREAM, false)
-
-    fun setLiveStream(ctx: Context, enabled: Boolean) {
-        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
-            .putBoolean(KEY_LIVE_STREAM, enabled)
-            .apply()
     }
 
     fun getGroqKey(ctx: Context): String =
@@ -128,11 +110,24 @@ object Prefs {
 
     fun getVoiceMacros(ctx: Context): String {
         val prefs = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
-        return if (prefs.contains(KEY_VOICE_MACROS)) {
-            prefs.getString(KEY_VOICE_MACROS, "") ?: ""
-        } else {
-            DEFAULT_VOICE_MACROS
+        if (!prefs.contains(KEY_VOICE_MACROS)) return DEFAULT_VOICE_MACROS
+        val existing = prefs.getString(KEY_VOICE_MACROS, "") ?: ""
+        if (!prefs.getBoolean(KEY_MACROS_V11_MERGED, false)) {
+            val existingTriggers = existing.lines()
+                .filter { "=" in it }
+                .map { it.substringBefore('=').trim().lowercase() }
+                .toSet()
+            val toAdd = DEFAULT_VOICE_MACROS.lines().filter { line ->
+                "=" in line && line.substringBefore('=').trim().lowercase() !in existingTriggers
+            }
+            val merged = if (toAdd.isEmpty()) existing else (existing.trim() + "\n" + toAdd.joinToString("\n")).trim()
+            prefs.edit()
+                .putString(KEY_VOICE_MACROS, merged)
+                .putBoolean(KEY_MACROS_V11_MERGED, true)
+                .apply()
+            return merged
         }
+        return existing
     }
 
     fun setVoiceMacros(ctx: Context, raw: String) {
@@ -206,20 +201,11 @@ object Prefs {
     }
 
     fun isAutoListen(ctx: Context): Boolean =
-        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_LISTEN, false)
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_LISTEN, true)
 
     fun setAutoListen(ctx: Context, enabled: Boolean) {
         ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_AUTO_LISTEN, enabled)
-            .apply()
-    }
-
-    fun isUseBtMic(ctx: Context): Boolean =
-        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean(KEY_USE_BT_MIC, false)
-
-    fun setUseBtMic(ctx: Context, enabled: Boolean) {
-        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
-            .putBoolean(KEY_USE_BT_MIC, enabled)
             .apply()
     }
 

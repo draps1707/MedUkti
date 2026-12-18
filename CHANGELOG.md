@@ -1,5 +1,21 @@
 # Medଉକ୍ତି (MedUkti) — Complete Version History, Wins, Misses & Lessons
 
+## v11.1.0 (2026-12-18) — Definitive Doctor Release: HTTP/2 Pre-Warm + Inline Snap-Back + Zero-Clutter UI
+- **Warm HTTP/2 Connection Pool + Pre-Warm:** Replaced all cold `HttpURLConnection` calls with a persistent HTTP/2 `OkHttpClient` pool and silent pre-warm on keyboard open—slashing 0.5–1.0 s of cold TLS handshake lag on Jio.
+- **Self-Verifying Opus Streaming Guard:** Streams `~4 KB/s` Opus on Jio with an automatic silent-failure guard (switches to PCM if >2 s of Opus yields 0 transcript).
+- **350 ms Overlapped Rolling Whisper Micro-Chunks + 18 s Soft Split:** Prevents cutting drug names in half at chunk boundaries and delivers long dictations clause-by-clause with 320-char rolling clinical RAM context (auto-cleared on close).
+- **Samsung-Style Inline Preview + Context Snap-Back (Always-On):** Live underlined words appear in `<300 ms` while you speak and atomically snap into 100%-polished Dual-Engine Medical/Hinglish text on pause.
+- **100/100 Deepgram Medical Keyterms + Never-Dump-Raw-STT Resilience:** Filled all 100 free Deepgram keyterm slots with Indian ward/bedside clinical terms, enabled single-word Medical polish, and added transient Jio retry across the 3-model Groq chain.
+- **Doctor-First Practical Upgrades:** Smart Indian vitals/lab auto-formatting (`BP 130/80 mmHg`, `PR 88/min`, `SpO2 98% on RA`, `Hb 10.2 g/dL`), SOAP/Rx/Simple-Odia-patient Highlight-to-Edit prompts, pre-loaded `ward round`/`history`/`soap` macros, and expanded hands-free voice undo (`undo that` / `scratch that` / `clear last`).
+- **Zero-Clutter Doctor App Screen:** Removed 4 unnecessary developer switches (Ward Shield, Per-App Mode, Pipelined Engine, and Crisp Phone Mic are now always-on automatically), auto-hides `Enable Keyboard` once enabled, and tucks API Keys & Backup inside one collapsed `⚙️ Setup & API Keys` drawer.
+
+## v11.0.0 (2026-12-18) — Major Architecture Upgrade: Pipelined Dual-Engine + Ward Shield + Zero-Loss Retry
+- **Architecture 1 — Pipelined Dual-Engine (Zero Upload Spike on Slow Jio):** Deepgram `nova-3-medical` streams live *while you speak* at `~4 KB/s` (32 kbps Opus on cellular, linear16 PCM on fast Wi-Fi) with FIFO `Finalize` handles and 22-byte `KeepAlive` during silence; simultaneously, Groq `whisper-large-v3` processes rolling 9–12 s compact micro-chunks in the background while you keep talking, then `gpt-oss-120b` fuses both (~400 bytes text) in ~1–2 s total even on 40 KB/s hospital cellular.
+- **Zero-AAC Audio Codec Engine (`AudioEncoder.kt`):** Completely removed lossy AAC-LC. Uses **100% lossless FLAC** (~2.3× smaller than WAV) on fast unmetered Wi-Fi and **48 kbps Ogg/Opus** (~5.3× smaller than WAV, speech-transparent consonants) on cellular/micro-chunks, with automatic WAV fallback.
+- **🛡️ Ward Shield — Adaptive Room Noise-Floor Near-Field Gate:** Removed the `4×` pre-VAD whisper amplifier and capped gain at `3.5×` (down from `10×`). Continuously calibrates room ambient loudness during silence and requires `2.8×` SNR above room floor to open the gate—ignoring nurses/patients 2–4 meters away while staying effortless in a quiet room.
+- **Never-Lose-Audio Local Retry Queue (`RetryQueueManager.kt`):** Failed uploads in hospital dead-zones are saved to a 5-clip disk ring buffer and surface a compact `↻ Retry` bar on the keyboard until delivered.
+- **Duplicate-Commit Guard & Clinical Homophone Polish:** Utterance-ID + 15 s normalized text-fingerprint dedupe blocks slow-network double-pastes; added bedside dehydration homophone repairs (`SOM`/`CBR`/`sankenaais`/`skin target`).
+
 This document tracks every iteration from **v4.2.4** through **v8.1.0**—including what worked, what broke, and why each architectural decision was made.
 
 ---

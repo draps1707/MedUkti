@@ -9,9 +9,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.inputmethodservice.InputMethodService
-import android.media.AudioDeviceInfo
 import android.media.AudioFormat
-import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
@@ -40,15 +38,29 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class MedUktiImeService : InputMethodService() {
 
     private enum class MicUiState { IDLE, LISTENING, LISTENING_POLISHING, POLISHING }
-    private var cachedVibrator: Vibrator? = null
 
+    private data class UtteranceWorkItem(
+        val id: Long,
+        val engine: AsrEngineType,
+        val fullSamples: FloatArray,
+        val tailSamples: FloatArray?,
+        val dgHandle: LiveStreamClient.FinalizeHandle?,
+        val dgCodecTag: String,
+        val whisperFutures: List<Future<String?>>,
+        val hadInterimPreview: Boolean,
+        val interimGen: Int
+    )
+
+    private var cachedVibrator: Vibrator? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val isListening = AtomicBoolean(false)
@@ -56,27 +68,37 @@ class MedUktiImeService : InputMethodService() {
     private var lastCommittedLen = 0
     private var lastCommittedPhrase = ""
     @Volatile private var lastCommittedContext = ""
+
+    // Duplicate-commit guard (prevents double-paste on slow Jio stall/reconnect)
+    private var lastCommittedFingerprint = ""
+    private var lastCommittedAtMs = 0L
+    private val utteranceSeq = AtomicLong(0L)
+    private val committedUtteranceIds = ArrayDeque<Long>()
+
     private var pendingWrongPhrase: String? = null
     private var pendingRightPhrase: String? = null
     private var saveFixBar: View? = null
     private var tvSaveFixLabel: TextView? = null
+    private var retryBar: View? = null
+    private var tvRetryLabel: TextView? = null
+    private val isRetryingClip = AtomicBoolean(false)
+
     private var vadConsumerJob: Job? = null
     private var liveLoopJob: Job? = null
     private var pendingAutoListenJob: Job? = null
-    private var pendingModeRestartRunnable: Runnable? = null
     private var userManuallyStopped = false
     private val pendingModeSwitchFrom = AtomicReference<AsrEngineType?>(null)
     private val pendingSegments = AtomicInteger(0)
     private val pendingUndeliveredText = AtomicReference<String?>(null)
     private val activeResolvedEngine = AtomicReference(AsrEngineType.MEDICAL)
-    private var activeStreamClient: LiveStreamClient? = null
+    @Volatile private var activeStreamClient: LiveStreamClient? = null
+    private val liveInterimGen = AtomicInteger(0)
     private var bsRepeatCount = 0
 
     private var btnModeOdia: TextView? = null
     private var btnModeMedical: TextView? = null
     private var btnModeHinglish: TextView? = null
     private var micRingContainer: LinearLayout? = null
-    private var ivKeyboardMic: ImageView? = null
     private var micAnimView: MicAnimView? = null
 
     private val processingWatchdog = Runnable {
@@ -139,10 +161,23 @@ class MedUktiImeService : InputMethodService() {
         btnModeMedical = view.findViewById(R.id.btnModeMedical)
         btnModeHinglish = view.findViewById(R.id.btnModeHinglish)
         micRingContainer = view.findViewById(R.id.micRingContainer)
-        ivKeyboardMic = view.findViewById(R.id.ivKeyboardMic)
         micAnimView = view.findViewById(R.id.micAnimView)
         saveFixBar = view.findViewById(R.id.saveFixBar)
         tvSaveFixLabel = view.findViewById(R.id.tvSaveFixLabel)
+        retryBar = view.findViewById(R.id.retryBar)
+        tvRetryLabel = view.findViewById(R.id.tvRetryLabel)
+
+        view.findViewById<View>(R.id.btnRetryClip)?.setOnClickListener {
+            buzz(18L)
+            retrySavedClip()
+        }
+        view.findViewById<View>(R.id.btnDismissRetry)?.setOnClickListener {
+            buzz(12L)
+            serviceScope.launch(Dispatchers.IO) {
+                RetryQueueManager.clearAll(this@MedUktiImeService)
+                withContext(Dispatchers.Main) { refreshRetryBar() }
+            }
+        }
 
         view.findViewById<View>(R.id.btnSaveFix)?.setOnClickListener {
             val w = pendingWrongPhrase
@@ -166,16 +201,11 @@ class MedUktiImeService : InputMethodService() {
             val wasListening = isListening.get()
             val prevMode = Prefs.getEngine(this)
             Prefs.setEngine(this, mode)
-            if (Prefs.isPerAppMode(this)) {
-                Prefs.setAppEngine(this, currentInputEditorInfo?.packageName, mode)
-            }
+            Prefs.setAppEngine(this, currentInputEditorInfo?.packageName, mode)
             activeResolvedEngine.set(mode)
             refreshModeUi()
             userManuallyStopped = false
-            pendingModeRestartRunnable?.let { mainHandler.removeCallbacks(it) }
-            pendingModeRestartRunnable = null
             if (wasListening && prevMode != mode) {
-                // Seamless zero-gap switch: flush buffered audio on prevMode inside the live loop without stopping AudioRecord
                 pendingModeSwitchFrom.set(prevMode)
             } else if (!wasListening) {
                 startContinuousDictation()
@@ -266,7 +296,64 @@ class MedUktiImeService : InputMethodService() {
         }
 
         refreshModeUi()
+        refreshRetryBar()
         return view
+    }
+
+    private fun refreshRetryBar() {
+        serviceScope.launch(Dispatchers.IO) {
+            val cnt = RetryQueueManager.count(this@MedUktiImeService)
+            withContext(Dispatchers.Main) {
+                if (cnt > 0) {
+                    tvRetryLabel?.text = if (cnt == 1) "↻ 1 unsent clip saved" else "↻ $cnt unsent clips saved"
+                    saveFixBar?.visibility = View.GONE
+                    retryBar?.visibility = View.VISIBLE
+                } else {
+                    retryBar?.visibility = View.GONE
+                }
+            }
+        }
+    }
+
+    private fun retrySavedClip() {
+        if (!isRetryingClip.compareAndSet(false, true)) return
+        if (!CloudAsrClient.isNetworkAvailable(this)) {
+            isRetryingClip.set(false)
+            Toast.makeText(this, "Still offline — clip stays saved", Toast.LENGTH_SHORT).show()
+            return
+        }
+        tvRetryLabel?.text = "↻ Retrying saved clip…"
+        setMicUiState(if (isListening.get()) MicUiState.LISTENING_POLISHING else MicUiState.POLISHING)
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                val clip = RetryQueueManager.peekNewest(this@MedUktiImeService)
+                if (clip == null) {
+                    withContext(Dispatchers.Main) { refreshRetryBar() }
+                    return@launch
+                }
+                val res = CloudAsrClient.transcribeSavedRetryClip(this@MedUktiImeService, clip, topicContext = lastCommittedContext)
+                res.onSuccess { text ->
+                    if (text.isNotEmpty()) {
+                        commitTranscript(text)
+                    }
+                    withContext(Dispatchers.Main) { refreshRetryBar() }
+                }.onFailure { err ->
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(this@MedUktiImeService, err.message ?: "Retry failed — clip kept", Toast.LENGTH_SHORT).show()
+                        refreshRetryBar()
+                    }
+                }
+            } finally {
+                isRetryingClip.set(false)
+                withContext(Dispatchers.Main) {
+                    if (!isListening.get() && !isProcessing && pendingSegments.get() == 0) {
+                        setMicUiState(MicUiState.IDLE)
+                    } else if (isListening.get() && pendingSegments.get() == 0) {
+                        setMicUiState(MicUiState.LISTENING)
+                    }
+                }
+            }
+        }
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
@@ -275,16 +362,15 @@ class MedUktiImeService : InputMethodService() {
         pendingUndeliveredText.getAndSet(null)?.let { rescued ->
             if (rescued.isNotBlank()) commitTranscript(rescued)
         }
+        CloudAsrClient.prewarmConnections(this)
         if (!restarting) {
             userManuallyStopped = false
-            // Per-App Mode Memory: automatically restore last mode used in this app
-            if (Prefs.isPerAppMode(this)) {
-                Prefs.getAppEngine(this, info?.packageName)?.let { remembered ->
-                    Prefs.setEngine(this, remembered)
-                }
+            Prefs.getAppEngine(this, info?.packageName)?.let { remembered ->
+                Prefs.setEngine(this, remembered)
             }
         }
         refreshModeUi()
+        refreshRetryBar()
         activeResolvedEngine.set(Prefs.getEngine(this))
         if (!isListening.get() && vadConsumerJob?.isActive != true) {
             isProcessing = false
@@ -309,18 +395,20 @@ class MedUktiImeService : InputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
-        // Do NOT stop listening here: apps like Gemini fire onFinishInputView during scroll refreshes
-        // while the keyboard window remains open. Actual close cleanup runs in onWindowHidden().
     }
 
     override fun onWindowHidden() {
         super.onWindowHidden()
         lastCommittedContext = ""
         pendingAutoListenJob?.cancel()
-        pendingModeRestartRunnable?.let { mainHandler.removeCallbacks(it) }
-        pendingModeRestartRunnable = null
         micAnimView?.setMode(MicAnimView.Mode.IDLE, immediate = true)
         if (isListening.get()) {
+            // Clear any active inline composing preview so Android doesn't auto-commit raw text before final polish arrives
+            try {
+                currentInputConnection?.setComposingText("", 1)
+                currentInputConnection?.finishComposingText()
+            } catch (_: Exception) {
+            }
             stopContinuousDictation(userInitiated = false)
         }
     }
@@ -347,7 +435,6 @@ class MedUktiImeService : InputMethodService() {
     }
 
     private fun setMicUiState(state: MicUiState) {
-        ivKeyboardMic?.visibility = View.GONE
         micAnimView?.visibility = View.VISIBLE
         when (state) {
             MicUiState.IDLE -> {
@@ -478,12 +565,37 @@ class MedUktiImeService : InputMethodService() {
         lastCommittedLen = 0
     }
 
-    private fun commitTranscript(text: String, replaceSelection: Boolean = false, replaceComposing: Boolean = false) {
+    private fun commitTranscript(
+        text: String,
+        replaceSelection: Boolean = false,
+        replaceComposing: Boolean = false,
+        utteranceId: Long = -1L
+    ) {
         val isPureNewline = text == "\n" || text == "\n\n"
         val rawClean = if (isPureNewline) text else text.trim()
         if (rawClean.isEmpty()) return
 
         mainHandler.post {
+            // Utterance-ID + text-fingerprint dedupe guard (blocks double-paste on slow Jio reconnects)
+            if (utteranceId > 0L) {
+                if (utteranceId in committedUtteranceIds) return@post
+                committedUtteranceIds.addLast(utteranceId)
+                while (committedUtteranceIds.size > 16) committedUtteranceIds.removeFirst()
+            }
+            if (!replaceSelection && !isPureNewline) {
+                val fp = rawClean.lowercase().replace(Regex("[^a-z0-9\\u0B00-\\u0B7F\\u0900-\\u097F]"), "")
+                val now = System.currentTimeMillis()
+                if (fp.length >= 12 && fp == lastCommittedFingerprint && (now - lastCommittedAtMs) < 15_000L) {
+                    if (replaceComposing) {
+                        currentInputConnection?.setComposingText("", 1)
+                        currentInputConnection?.finishComposingText()
+                    }
+                    return@post
+                }
+                lastCommittedFingerprint = fp
+                lastCommittedAtMs = now
+            }
+
             val ic = currentInputConnection
             if (ic == null) {
                 val prev = pendingUndeliveredText.get()
@@ -504,7 +616,7 @@ class MedUktiImeService : InputMethodService() {
             }
 
             val lowerCmd = rawClean.lowercase().trimEnd('.', ',', '!', '?')
-            if (lowerCmd == "undo that" || lowerCmd == "delete last" || lowerCmd == "undo last") {
+            if (lowerCmd == "undo that" || lowerCmd == "scratch that" || lowerCmd == "delete last" || lowerCmd == "undo last" || lowerCmd == "clear last") {
                 undoLastCommitted()
                 return@post
             }
@@ -515,7 +627,6 @@ class MedUktiImeService : InputMethodService() {
             }
 
             if (replaceComposing) {
-                // Clear interim composing span before reading cursor context so spacing/caps are exact and zero text is duplicated
                 ic.setComposingText("", 1)
                 ic.finishComposingText()
             }
@@ -555,7 +666,7 @@ class MedUktiImeService : InputMethodService() {
             val cleanCommitted = formatted.trim().trimEnd('.', ',', '!', '?')
             lastCommittedPhrase = cleanCommitted
             val mergedCtx = if (lastCommittedContext.isBlank()) formatted.trim() else "$lastCommittedContext ${formatted.trim()}"
-            lastCommittedContext = mergedCtx.takeLast(180)
+            lastCommittedContext = mergedCtx.takeLast(320)
             serviceScope.launch(Dispatchers.IO) { Prefs.appendHistory(this@MedUktiImeService, outText) }
             val wrong = pendingWrongPhrase
             if (wrong != null && cleanCommitted.isNotEmpty() && cleanCommitted.length <= 40 &&
@@ -563,7 +674,9 @@ class MedUktiImeService : InputMethodService() {
             ) {
                 pendingRightPhrase = cleanCommitted
                 tvSaveFixLabel?.text = "Save fix: $wrong → $cleanCommitted"
-                saveFixBar?.visibility = View.VISIBLE
+                if (retryBar?.visibility != View.VISIBLE) {
+                    saveFixBar?.visibility = View.VISIBLE
+                }
             }
         }
     }
@@ -574,9 +687,9 @@ class MedUktiImeService : InputMethodService() {
             Toast.makeText(this, "Grant Microphone permission in MedUkti", Toast.LENGTH_SHORT).show()
             return
         }
+        // Hospital elevator / zero-bar dead-zone support: allow recording offline and auto-save to ↻ Retry!
         if (!CloudAsrClient.isNetworkAvailable(this)) {
-            Toast.makeText(this, "No internet connection", Toast.LENGTH_SHORT).show()
-            return
+            Toast.makeText(this, "Offline — dictation will save to ↻ Retry", Toast.LENGTH_SHORT).show()
         }
         val selected = Prefs.getEngine(this)
         if ((selected == AsrEngineType.MEDICAL || selected == AsrEngineType.HINGLISH) &&
@@ -596,49 +709,92 @@ class MedUktiImeService : InputMethodService() {
             return
         }
 
-        // Determine if optional Deepgram Live WebSocket Streaming should run (never when text is selected for Highlight-to-Edit)
         val hasSelectionAtStart = (currentInputConnection?.getSelectedText(0)?.toString()?.trim()?.length ?: 0) >= 2
-        val useLiveStream = Prefs.isLiveStream(this) &&
-            Prefs.getDeepgramKey(this).isNotBlank() &&
-            !hasSelectionAtStart
+        val showLivePreview = !hasSelectionAtStart
 
         activeResolvedEngine.set(selected)
         isListening.set(true)
         isProcessing = false
 
-        val segmentChannel = Channel<Pair<FloatArray, AsrEngineType>>(Channel.UNLIMITED)
+        val workChannel = Channel<UtteranceWorkItem>(Channel.UNLIMITED)
 
         pendingSegments.set(0)
         vadConsumerJob = serviceScope.launch(Dispatchers.IO) {
-            for ((seg, segEngine) in segmentChannel) {
+            try {
+            for (item in workChannel) {
                 mainHandler.post {
                     setMicUiState(
                         if (isListening.get()) MicUiState.LISTENING_POLISHING else MicUiState.POLISHING
                     )
                 }
                 try {
+                    if (!CloudAsrClient.isNetworkAvailable(this@MedUktiImeService)) {
+                        item.whisperFutures.forEach { it.cancel(true) }
+                        val saved = CloudAsrClient.saveOfflineClipToRetry(this@MedUktiImeService, item.engine, item.fullSamples)
+                        if (saved) {
+                            mainHandler.post {
+                                Toast.makeText(this@MedUktiImeService, "Offline — saved to ↻ Retry", Toast.LENGTH_SHORT).show()
+                                refreshRetryBar()
+                            }
+                        }
+                        continue
+                    }
                     val selectedText = withContext(Dispatchers.Main) {
                         currentInputConnection?.getSelectedText(0)?.toString()?.trim().orEmpty()
                     }
-                    val res = CloudAsrClient.transcribeFinal(this@MedUktiImeService, segEngine, seg, cursorContext = lastCommittedContext)
+                    val res = if (selectedText.length < 2 && (item.dgHandle != null || item.whisperFutures.isNotEmpty())) {
+                        CloudAsrClient.completePipelinedUtterance(
+                            ctx = this@MedUktiImeService,
+                            engine = item.engine,
+                            dgHandle = item.dgHandle,
+                            dgCodecTag = item.dgCodecTag,
+                            whisperFutures = item.whisperFutures,
+                            tailSamples = item.tailSamples,
+                            fullSamples = item.fullSamples,
+                            topicContext = lastCommittedContext
+                        )
+                    } else {
+                        item.whisperFutures.forEach { it.cancel(true) }
+                        CloudAsrClient.transcribeFinal(
+                            ctx = this@MedUktiImeService,
+                            engine = item.engine,
+                            samples = item.fullSamples,
+                            cursorContext = lastCommittedContext
+                        )
+                    }
+                    val shouldReplaceComposing = item.hadInterimPreview && (liveInterimGen.get() == item.interimGen)
                     res.onSuccess { spokenText ->
-                        if (spokenText.isEmpty()) return@onSuccess
+                        if (spokenText.isEmpty()) {
+                            if (shouldReplaceComposing) {
+                                mainHandler.post {
+                                    currentInputConnection?.setComposingText("", 1)
+                                    currentInputConnection?.finishComposingText()
+                                }
+                            }
+                            return@onSuccess
+                        }
                         if (selectedText.length >= 2) {
-                            // Highlight-to-Edit & Smart Voice Rewrite
                             val rewriteRes = CloudAsrClient.rewriteSelectedText(this@MedUktiImeService, selectedText, spokenText)
                             rewriteRes.onSuccess { rewritten ->
-                                if (rewritten.isNotEmpty()) commitTranscript(rewritten, replaceSelection = true)
+                                if (rewritten.isNotEmpty()) commitTranscript(rewritten, replaceSelection = true, utteranceId = item.id)
                             }.onFailure { err ->
                                 mainHandler.post {
                                     Toast.makeText(this@MedUktiImeService, err.message ?: "Rewrite failed", Toast.LENGTH_SHORT).show()
                                 }
                             }
                         } else {
-                            commitTranscript(spokenText)
+                            commitTranscript(spokenText, replaceComposing = shouldReplaceComposing, utteranceId = item.id)
                         }
                     }.onFailure { err ->
+                        if (shouldReplaceComposing) {
+                            mainHandler.post {
+                                currentInputConnection?.setComposingText("", 1)
+                                currentInputConnection?.finishComposingText()
+                            }
+                        }
                         mainHandler.post {
-                            Toast.makeText(this@MedUktiImeService, err.message ?: "Network error", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this@MedUktiImeService, "${err.message ?: "Network error"} — saved to Retry", Toast.LENGTH_SHORT).show()
+                            refreshRetryBar()
                         }
                     }
                 } finally {
@@ -652,10 +808,18 @@ class MedUktiImeService : InputMethodService() {
                     }
                 }
             }
-            withContext(Dispatchers.Main + NonCancellable) {
-                mainHandler.removeCallbacks(processingWatchdog)
-                isProcessing = false
-                if (!isListening.get()) setMicUiState(MicUiState.IDLE)
+            } finally {
+                // Close any lingering WebSocket even on manual cancel while polishing
+                if (!isListening.get()) {
+                    val leftover = activeStreamClient
+                    activeStreamClient = null
+                    leftover?.finishAndClose()
+                }
+                withContext(Dispatchers.Main + NonCancellable) {
+                    mainHandler.removeCallbacks(processingWatchdog)
+                    isProcessing = false
+                    if (!isListening.get()) setMicUiState(MicUiState.IDLE)
+                }
             }
         }
 
@@ -672,93 +836,44 @@ class MedUktiImeService : InputMethodService() {
 
             var recorder: AudioRecord? = null
             val sileroVad = SileroVadDetector.createOrNull(this@MedUktiImeService)
-            val audioMgr = getSystemService(AUDIO_SERVICE) as? AudioManager
-            var btScoStarted = false
-            var btCommDeviceSet = false
+
             var streamClient: LiveStreamClient? = null
-            var streamingActive = false
+            val utteranceInterimActive = AtomicBoolean(false)
 
-            val liveInterimGen = AtomicInteger(0)
-            val liveFinalChannel = Channel<Triple<String, AsrEngineType, Int>>(Channel.UNLIMITED)
-            val liveFinalConsumer = serviceScope.launch(Dispatchers.IO) {
-                for ((rawFinal, finalEngine, finalGen) in liveFinalChannel) {
-                    val cleaned = CloudAsrClient.polishLiveFinal(this@MedUktiImeService, rawFinal, finalEngine, topicContext = lastCommittedContext)
-                    val matchesCurrentInterim = (liveInterimGen.get() == finalGen)
-                    if (cleaned.isNotEmpty()) {
-                        commitTranscript(cleaned, replaceComposing = matchesCurrentInterim)
-                    } else if (matchesCurrentInterim) {
-                        mainHandler.post {
-                            currentInputConnection?.setComposingText("", 1)
-                            currentInputConnection?.finishComposingText()
-                        }
-                    }
-                }
-            }
-
-            fun openStream(engine: AsrEngineType) {
+            fun openPipelinedStream(engine: AsrEngineType) {
                 streamClient?.finishAndClose()
+                streamClient = null
+                activeStreamClient = null
+                if (engine == AsrEngineType.ODIA || hasSelectionAtStart) return
+                if (!CloudAsrClient.isNetworkAvailable(this@MedUktiImeService)) return
+                if (Prefs.getDeepgramKey(this@MedUktiImeService).isBlank()) return
+                val preferOpus = !AudioEncoder.isFastUnmeteredWifi(this@MedUktiImeService)
                 val client = LiveStreamClient(
                     ctx = this@MedUktiImeService,
                     engine = engine,
-                    onInterim = { interim ->
-                        liveInterimGen.incrementAndGet()
-                        mainHandler.post {
-                            currentInputConnection?.setComposingText(interim, 1)
+                    preferOpus = preferOpus,
+                    onInterim = if (showLivePreview) { interim ->
+                        if (pendingSegments.get() == 0) {
+                            val gen = liveInterimGen.incrementAndGet()
+                            mainHandler.post {
+                                val ic = currentInputConnection
+                                val hasLiveSelection = (ic?.getSelectedText(0)?.length ?: 0) >= 2
+                                if (isListening.get() && pendingSegments.get() == 0 && !hasLiveSelection && liveInterimGen.get() == gen) {
+                                    utteranceInterimActive.set(true)
+                                    ic?.setComposingText(interim, 1)
+                                }
+                            }
                         }
-                    },
-                    onFinal = { rawFinal ->
-                        liveFinalChannel.trySend(Triple(rawFinal, engine, liveInterimGen.get()))
-                    },
-                    onError = { errMsg ->
-                        streamingActive = false
-                        mainHandler.post {
-                            currentInputConnection?.finishComposingText()
-                            Toast.makeText(this@MedUktiImeService, "Live Stream: $errMsg (switched to batch)", Toast.LENGTH_SHORT).show()
-                        }
-                    }
+                    } else null,
+                    onError = null // Silent fallback to compact Ogg/FLAC batch on WS drop
                 )
                 if (client.connect()) {
                     streamClient = client
                     activeStreamClient = client
-                    streamingActive = true
                 }
             }
 
             try {
-                var preferredBt: AudioDeviceInfo? = null
-                val useBtMic = Prefs.isUseBtMic(this@MedUktiImeService)
-                if (useBtMic && audioMgr != null) {
-                    try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            val hasBtMic = audioMgr.getDevices(AudioManager.GET_DEVICES_INPUTS).any {
-                                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-                            }
-                            val btDev = if (hasBtMic) audioMgr.availableCommunicationDevices.firstOrNull {
-                                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-                            } else null
-                            if (btDev != null) {
-                                btCommDeviceSet = audioMgr.setCommunicationDevice(btDev)
-                                preferredBt = btDev
-                            }
-                        } else if (audioMgr.isBluetoothScoAvailableOffCall) {
-                            val hasBt = audioMgr.getDevices(AudioManager.GET_DEVICES_INPUTS).any {
-                                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-                            }
-                            if (hasBt) {
-                                @Suppress("DEPRECATION")
-                                audioMgr.startBluetoothSco()
-                                @Suppress("DEPRECATION")
-                                audioMgr.isBluetoothScoOn = true
-                                btScoStarted = true
-                            }
-                        }
-                    } catch (_: Exception) {
-                        // Never let a Bluetooth permission/routing error kill the phone's built-in mic
-                        preferredBt = null
-                    }
-                }
                 recorder = AudioRecord(
                     MediaRecorder.AudioSource.VOICE_RECOGNITION,
                     sampleRate,
@@ -769,12 +884,7 @@ class MedUktiImeService : InputMethodService() {
                 if (recorder.state != AudioRecord.STATE_INITIALIZED) {
                     throw IllegalStateException("Mic unavailable")
                 }
-                if (preferredBt != null) {
-                    recorder.preferredDevice = preferredBt
-                }
-                if (useLiveStream) {
-                    openStream(activeResolvedEngine.get())
-                }
+                openPipelinedStream(activeResolvedEngine.get())
                 recorder.startRecording()
                 mainHandler.post {
                     if (isListening.get()) {
@@ -785,12 +895,17 @@ class MedUktiImeService : InputMethodService() {
 
                 val shortBuf = ShortArray(frameSamples)
                 val floatBuf = FloatArray(frameSamples)
-                val vadBuf = FloatArray(frameSamples)
-                val softSplitSamples = sampleRate * 22 // After 22s, split cleanly on first ~256 ms breath pause
-                val maxSegSamples = sampleRate * 35 // 35s hard ceiling if speaker never pauses
-                val preRollSlots = 15 // 480 ms pre-roll so first soft syllable is never clipped
+                val softSplitSamples = sampleRate * 18 // ChatGPT-feel clause split after 18s on natural breath pause
+                val maxSegSamples = sampleRate * 35 // 35s hard ceiling
+                val whisperSoftSliceSamples = sampleRate * 9 // Rolling Whisper micro-chunk at 9s breath pause
+                val whisperHardSliceSamples = sampleRate * 12 // Rolling Whisper micro-chunk hard cap at 12s
+                val whisperOverlapSamples = 5600 // 350 ms overlap so boundary drug names are NEVER cut in half
+                val preRollSlots = 15 // 480 ms pre-roll
                 val speechBuf = FloatArray(maxSegSamples + frameSamples * (preRollSlots + 2))
                 var speechLen = 0
+                var whisperChunkStartIdx = 0
+                var currentWhisperFutures = ArrayList<Future<String?>>()
+
                 val preRollBuf = Array(preRollSlots) { FloatArray(frameSamples) }
                 val preRollLens = IntArray(preRollSlots)
                 var preRollHead = 0
@@ -800,24 +915,63 @@ class MedUktiImeService : InputMethodService() {
                 var activeSpeechFrames = 0
                 var silenceFrames = 0
 
+                // Adaptive Ambient Room Noise Floor (Always-On Ward Shield Near-Field SNR Gate)
+                var ambientFloorEma = 0.0030f
+
+                fun dispatchUtterance(targetEngine: AsrEngineType) {
+                    if (speechLen >= 4800 && activeSpeechFrames >= 4) {
+                        val fullCopy = speechBuf.copyOf(speechLen)
+                        val tailCopy = if (targetEngine != AsrEngineType.ODIA && !hasSelectionAtStart && speechLen - whisperChunkStartIdx >= 4000) {
+                            val tailStart = if (whisperChunkStartIdx > 0) (whisperChunkStartIdx - whisperOverlapSamples).coerceAtLeast(0) else 0
+                            speechBuf.copyOfRange(tailStart, speechLen)
+                        } else null
+                        pendingSegments.incrementAndGet()
+                        val hadInterim = utteranceInterimActive.getAndSet(false)
+                        val dgActive = streamClient?.takeIf { it.engine == targetEngine && it.isAlive() }
+                        val dgHandle = dgActive?.requestFinalizeHandle()
+                        val dgCodec = dgActive?.codecTag() ?: "Batch"
+                        workChannel.trySend(
+                            UtteranceWorkItem(
+                                id = utteranceSeq.incrementAndGet(),
+                                engine = targetEngine,
+                                fullSamples = fullCopy,
+                                tailSamples = tailCopy,
+                                dgHandle = dgHandle,
+                                dgCodecTag = dgCodec,
+                                whisperFutures = currentWhisperFutures,
+                                hadInterimPreview = hadInterim,
+                                interimGen = liveInterimGen.get()
+                            )
+                        )
+                    } else {
+                        currentWhisperFutures.forEach { it.cancel(true) }
+                        if (utteranceInterimActive.getAndSet(false)) {
+                            mainHandler.post {
+                                currentInputConnection?.setComposingText("", 1)
+                                currentInputConnection?.finishComposingText()
+                            }
+                        }
+                    }
+                    speechLen = 0
+                    whisperChunkStartIdx = 0
+                    currentWhisperFutures = ArrayList()
+                    inSpeech = false
+                    consecSpeechFrames = 0
+                    activeSpeechFrames = 0
+                    silenceFrames = 0
+                    sileroVad?.reset()
+                }
+
                 pendingModeSwitchFrom.set(null)
                 while (isListening.get()) {
                     val switchedFrom = pendingModeSwitchFrom.getAndSet(null)
                     if (switchedFrom != null) {
-                        if (streamingActive) {
-                            openStream(activeResolvedEngine.get())
-                        } else if (inSpeech && speechLen >= 4800 && activeSpeechFrames >= 4) {
-                            pendingSegments.incrementAndGet()
-                            segmentChannel.trySend(speechBuf.copyOf(speechLen) to switchedFrom)
+                        if (inSpeech) {
+                            dispatchUtterance(switchedFrom)
                         }
-                        speechLen = 0
                         preRollHead = 0
                         preRollCount = 0
-                        inSpeech = false
-                        consecSpeechFrames = 0
-                        activeSpeechFrames = 0
-                        silenceFrames = 0
-                        sileroVad?.reset()
+                        openPipelinedStream(activeResolvedEngine.get())
                     }
                     val read = recorder.read(shortBuf, 0, frameSamples)
                     if (read <= 0) {
@@ -830,45 +984,36 @@ class MedUktiImeService : InputMethodService() {
                     val curEngine = activeResolvedEngine.get()
                     val rms = CloudAsrClient.computeRms(floatBuf, 0, read)
 
-                    if (streamingActive) {
-                        micAnimView?.updateAudioLevel(rms, rms >= 0.0015f)
-                        if (rms in 0.0012f..0.025f) {
-                            val g = (0.060f / rms).coerceAtMost(5.0f)
-                            for (i in 0 until read) {
-                                vadBuf[i] = (floatBuf[i] * g).coerceIn(-0.96f, 0.96f)
-                            }
-                            streamClient?.sendPcm16(vadBuf, read)
-                        } else {
-                            streamClient?.sendPcm16(floatBuf, read)
-                        }
-                        continue
+                    // Feed RAW floatBuf directly to Silero VAD v6 (ZERO 4x spy-mic whisper pre-boost!)
+                    val vadProb = if (sileroVad != null && read == frameSamples) {
+                        sileroVad.predict(floatBuf)
+                    } else 1.0f
+
+                    // Continuously calibrate room ambient noise floor during non-speech silence
+                    if (!inSpeech && vadProb < 0.35f) {
+                        ambientFloorEma = (ambientFloorEma * 0.94f + rms * 0.06f).coerceIn(0.0015f, 0.045f)
                     }
 
-                    val vadProb = if (sileroVad != null && read == frameSamples) {
-                        if (rms in 0.0008f..0.015f) {
-                            val preGain = (0.030f / rms).coerceAtMost(4.0f)
-                            for (i in 0 until read) {
-                                vadBuf[i] = (floatBuf[i] * preGain).coerceIn(-0.98f, 0.98f)
-                            }
-                            sileroVad.predict(vadBuf)
-                        } else {
-                            sileroVad.predict(floatBuf)
-                        }
-                    } else 1.0f
-                    // Silero VAD hysteresis: 0.45 to start speech, 0.25 to stay in speech (prevents soft word endings from cutting off)
+                    val startRmsGate = maxOf(0.0038f, ambientFloorEma * 2.8f)
+                    val stayRmsGate = maxOf(0.0022f, ambientFloorEma * 1.6f)
+                    val startVadGate = 0.50f
+                    val stayVadGate = 0.28f
+
                     val isSpeechFrame = if (sileroVad != null) {
                         if (inSpeech) {
-                            vadProb >= 0.25f && rms >= 0.0008f
+                            vadProb >= stayVadGate && rms >= stayRmsGate
                         } else {
-                            vadProb >= 0.45f && rms >= 0.0012f
+                            vadProb >= startVadGate && rms >= startRmsGate
                         }
                     } else {
-                        rms >= if (inSpeech) 0.0012f else 0.002f
+                        rms >= if (inSpeech) stayRmsGate else startRmsGate
                     }
 
                     micAnimView?.updateAudioLevel(rms, isSpeechFrame)
 
                     if (!inSpeech) {
+                        // Keep WebSocket warm with 22-byte KeepAlive during silence (zero ward audio streamed!)
+                        streamClient?.maybeSendKeepAlive()
                         val slot = if (preRollCount < preRollSlots) {
                             val idx = (preRollHead + preRollCount) % preRollSlots
                             preRollCount++
@@ -888,12 +1033,19 @@ class MedUktiImeService : InputMethodService() {
                         if (inSpeech || consecSpeechFrames >= 2) activeSpeechFrames++
                         if (!inSpeech && consecSpeechFrames >= 2) {
                             inSpeech = true
+                            // Reconnect stream automatically if Jio dropped it while idle
+                            if (curEngine != AsrEngineType.ODIA && !hasSelectionAtStart &&
+                                (streamClient == null || streamClient?.isAlive() != true)
+                            ) {
+                                openPipelinedStream(curEngine)
+                            }
                             for (k in 0 until preRollCount) {
                                 val slot = (preRollHead + k) % preRollSlots
                                 val n = preRollLens[slot].coerceAtMost(speechBuf.size - speechLen)
                                 if (n > 0) {
                                     System.arraycopy(preRollBuf[slot], 0, speechBuf, speechLen, n)
                                     speechLen += n
+                                    streamClient?.sendPcm16(preRollBuf[slot], n)
                                 }
                             }
                             preRollHead = 0
@@ -903,6 +1055,7 @@ class MedUktiImeService : InputMethodService() {
                             if (n > 0) {
                                 System.arraycopy(floatBuf, 0, speechBuf, speechLen, n)
                                 speechLen += n
+                                streamClient?.sendPcm16(floatBuf, n)
                             }
                         }
                         silenceFrames = 0
@@ -914,69 +1067,56 @@ class MedUktiImeService : InputMethodService() {
                             if (n > 0) {
                                 System.arraycopy(floatBuf, 0, speechBuf, speechLen, n)
                                 speechLen += n
+                                streamClient?.sendPcm16(floatBuf, n)
                             }
                         }
                     }
 
-                    // Calm 1.55s thinking-pause hangover (prevents starter words like "Aur baaki..." from stranding);
-                    // after 22s, split cleanly on the first ~320 ms breath pause.
+                    // Rolling Background Groq Whisper Micro-Chunks (Architecture 1 Pipelining!)
+                    // Fires 9-12s compact Ogg/Opus (~55 KB) or FLAC slices WHILE user keeps speaking
+                    if (inSpeech && curEngine != AsrEngineType.ODIA && !hasSelectionAtStart && CloudAsrClient.isNetworkAvailable(this@MedUktiImeService)) {
+                        val unuploaded = speechLen - whisperChunkStartIdx
+                        val shouldSliceWhisper = (unuploaded >= whisperSoftSliceSamples && silenceFrames >= 3) ||
+                            (unuploaded >= whisperHardSliceSamples)
+                        if (shouldSliceWhisper) {
+                            val sliceStart = (whisperChunkStartIdx - whisperOverlapSamples).coerceAtLeast(0)
+                            val slice = speechBuf.copyOfRange(sliceStart, speechLen)
+                            whisperChunkStartIdx = speechLen
+                            CloudAsrClient.submitWhisperMicroChunk(this@MedUktiImeService, slice, curEngine)
+                                ?.let { currentWhisperFutures.add(it) }
+                        }
+                    }
+
+                    // Calm 1.55s thinking-pause hangover; after 18s, split cleanly on first ~320 ms breath pause
                     val hangoverFrames = if (speechLen >= softSplitSamples) 10 else 48
                     val segDone = inSpeech && (silenceFrames >= hangoverFrames || speechLen >= maxSegSamples)
                     if (segDone) {
-                        if (speechLen >= 4800 && activeSpeechFrames >= 4) {
-                            pendingSegments.incrementAndGet()
-                            segmentChannel.trySend(speechBuf.copyOf(speechLen) to curEngine)
-                        }
-                        speechLen = 0
-                        inSpeech = false
-                        activeSpeechFrames = 0
-                        silenceFrames = 0
-                        sileroVad?.reset()
+                        dispatchUtterance(curEngine)
                     }
                 }
 
-                if (!streamingActive && inSpeech && speechLen >= 4800 && activeSpeechFrames >= 4) {
+                if (inSpeech) {
                     val flushEngine = pendingModeSwitchFrom.getAndSet(null) ?: activeResolvedEngine.get()
-                    pendingSegments.incrementAndGet()
-                    segmentChannel.trySend(speechBuf.copyOf(speechLen) to flushEngine)
+                    dispatchUtterance(flushEngine)
                 }
             } catch (e: Exception) {
                 mainHandler.post {
                     Toast.makeText(this@MedUktiImeService, e.message ?: "Mic error", Toast.LENGTH_SHORT).show()
                 }
             } finally {
-                val hadStream = streamClient != null
-                streamClient?.finishAndClose()
-                activeStreamClient = null
-                if (hadStream) {
-                    // Let Deepgram flush final utterance before closing sequential consumer
-                    serviceScope.launch(Dispatchers.IO) {
-                        delay(1700L)
-                        liveFinalChannel.close()
-                        liveFinalConsumer.join()
-                        mainHandler.post {
-                            if (!isListening.get()) currentInputConnection?.finishComposingText()
-                        }
-                    }
-                } else {
-                    liveFinalChannel.close()
-                    mainHandler.post { currentInputConnection?.finishComposingText() }
+                val closingStream = streamClient
+                streamClient = null
+                // Let vadConsumerJob close activeStreamClient once all queued utterances finish draining;
+                // only close immediately if no consumer is active to avoid starving the final utterance's Finalize.
+                if (closingStream != null && vadConsumerJob?.isActive != true) {
+                    if (activeStreamClient === closingStream) activeStreamClient = null
+                    closingStream.finishAndClose()
                 }
-                segmentChannel.close()
+                workChannel.close()
                 try { recorder?.stop() } catch (_: Exception) {}
                 try { recorder?.release() } catch (_: Exception) {}
                 try { sileroVad?.release() } catch (_: Exception) {}
-                try {
-                    if (btCommDeviceSet && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        audioMgr?.clearCommunicationDevice()
-                    }
-                    if (btScoStarted) {
-                        @Suppress("DEPRECATION")
-                        audioMgr?.isBluetoothScoOn = false
-                        @Suppress("DEPRECATION")
-                        audioMgr?.stopBluetoothSco()
-                    }
-                } catch (_: Exception) {}
+
                 mainHandler.post {
                     isListening.set(false)
                     if (vadConsumerJob?.isActive == true) {
@@ -996,11 +1136,7 @@ class MedUktiImeService : InputMethodService() {
     private fun stopContinuousDictation(userInitiated: Boolean = false) {
         if (userInitiated) userManuallyStopped = true
         pendingAutoListenJob?.cancel()
-        pendingModeRestartRunnable?.let { mainHandler.removeCallbacks(it) }
-        pendingModeRestartRunnable = null
         isListening.set(false)
-        activeStreamClient?.finishAndClose()
-        activeStreamClient = null
         if (pendingSegments.get() > 0 || vadConsumerJob?.isActive == true) {
             isProcessing = true
             setMicUiState(MicUiState.POLISHING)

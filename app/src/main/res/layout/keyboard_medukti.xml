@@ -9,6 +9,51 @@
     android:paddingBottom="8dp">
 
     <LinearLayout
+        android:id="@+id/retryBar"
+        android:layout_width="match_parent"
+        android:layout_height="34dp"
+        android:layout_marginBottom="6dp"
+        android:background="@drawable/bg_card_dark"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="10dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/tvRetryLabel"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="↻ 1 unsent clip saved"
+            android:textColor="#FBBF24"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/btnRetryClip"
+            android:layout_width="wrap_content"
+            android:layout_height="26dp"
+            android:background="@drawable/bg_key_accent"
+            android:gravity="center"
+            android:paddingHorizontal="10dp"
+            android:text="Retry"
+            android:textColor="#FFFFFF"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnDismissRetry"
+            android:layout_width="26dp"
+            android:layout_height="26dp"
+            android:layout_marginStart="6dp"
+            android:gravity="center"
+            android:text="✕"
+            android:textColor="#9AA5B4"
+            android:textSize="13sp" />
+    </LinearLayout>
+
+    <LinearLayout
         android:id="@+id/saveFixBar"
         android:layout_width="match_parent"
         android:layout_height="34dp"
@@ -103,15 +148,6 @@
             android:foreground="@drawable/bg_mic_pill_idle"
             android:gravity="center"
             android:orientation="horizontal">
-
-            <ImageView
-                android:id="@+id/ivKeyboardMic"
-                android:layout_width="22dp"
-                android:layout_height="22dp"
-                android:contentDescription="Speak"
-                android:src="@android:drawable/ic_btn_speak_now"
-                android:tint="#2DD4BF"
-                android:visibility="gone" />
 
             <com.medukti.keyboard.MicAnimView
                 android:id="@+id/micAnimView"

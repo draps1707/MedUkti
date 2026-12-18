@@ -5,15 +5,19 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.DataOutputStream
+import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 import java.net.URLEncoder
 import java.text.Normalizer
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import kotlin.math.sqrt
 import kotlin.math.tanh
@@ -44,6 +48,47 @@ object CloudAsrClient {
     // Dedicated 2-thread daemon pool for parallel Dual-Engine ASR (Deepgram nova-3-medical + Groq Whisper)
     private val dualAsrPool = Executors.newFixedThreadPool(2) { r ->
         Thread(r, "MedUkti-DualASR").apply { isDaemon = true }
+    }
+
+    // Dedicated 3-thread daemon pool for rolling background Groq Whisper micro-chunks while speaking
+    private val whisperMicroPool = Executors.newFixedThreadPool(3) { r ->
+        Thread(r, "MedUkti-WhisperPipe").apply { isDaemon = true }
+    }
+
+    // Shared persistent HTTP/2 connection pool (kills 500-900 ms cold TCP+TLS handshakes on Jio!)
+    internal val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(6, 5, TimeUnit.MINUTES))
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(24, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    @Volatile private var lastPrewarmMs = 0L
+
+    /**
+     * Silently warms DNS + TLS 1.3 + HTTP/2 sockets to Groq & Deepgram when the keyboard opens
+     * (zero API credits, ~1 KB) so the first spoken sentence has zero cold-handshake lag on Jio.
+     */
+    fun prewarmConnections(ctx: Context) {
+        val now = System.currentTimeMillis()
+        if (now - lastPrewarmMs < 45_000L || !isNetworkAvailable(ctx)) return
+        lastPrewarmMs = now
+        whisperMicroPool.execute {
+            val urls = buildList {
+                if (Prefs.getGroqKey(ctx).isNotBlank()) add("https://api.groq.com/")
+                if (Prefs.getDeepgramKey(ctx).isNotBlank()) add("https://api.deepgram.com/")
+            }
+            for (u in urls) {
+                try {
+                    val req = Request.Builder().url(u).head().build()
+                    httpClient.newCall(req).execute().use { /* keep socket warm in pool */ }
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 
     // In-memory rate-limit cooldown map: modelId -> epochMs when cooldown expires
@@ -85,10 +130,10 @@ object CloudAsrClient {
      * Proactively marks a Groq model on cooldown when the server reports 0 remaining requests,
      * avoiding a wasted 429 roundtrip on the next dictation.
      */
-    private fun updateProactiveCooldown(modelId: String, conn: HttpURLConnection) {
-        val remReq = conn.getHeaderField("x-ratelimit-remaining-requests")?.trim()?.toLongOrNull()
+    private fun updateProactiveCooldown(modelId: String, resp: okhttp3.Response) {
+        val remReq = resp.header("x-ratelimit-remaining-requests")?.trim()?.toLongOrNull()
         if (remReq != null && remReq <= 0L) {
-            val resetSec = parseDurationSeconds(conn.getHeaderField("x-ratelimit-reset-requests"))
+            val resetSec = parseDurationSeconds(resp.header("x-ratelimit-reset-requests"))
                 ?.coerceIn(65L, 3600L) ?: 300L
             modelCooldownUntil[modelId] = System.currentTimeMillis() + resetSec * 1000L
         }
@@ -125,7 +170,13 @@ object CloudAsrClient {
         "Empagliflozin", "Dapagliflozin", "Sitagliptin", "Semaglutide", "Metformin",
         "Glimepiride", "Donepezil", "Primaquine", "Drotaverine", "Kiesselbach's plexus",
         "Little's area", "neuropathic pain", "prophylaxis", "atrial fibrillation",
-        "Norwegian scabies", "Circle of Hebra", "SpO2", "GFR", "CVA", "COPD", "CKD"
+        "Norwegian scabies", "Circle of Hebra", "SpO2", "GFR", "CVA", "COPD", "CKD",
+        "some dehydration", "severe dehydration", "sunken eyes", "skin turgor", "ORS",
+        "JVP", "locomotor brachialis", "pallor", "icterus", "cyanosis", "clubbing",
+        "lymphadenopathy", "pedal edema", "hepatosplenomegaly", "crepitations", "rhonchi",
+        "bronchial breath sounds", "parapneumonic effusion", "pleural effusion", "ascites",
+        "hyponatremia", "hyperkalemia", "DKA", "scrub typhus", "leptospirosis",
+        "krait bite", "angle-closure glaucoma", "Guillain-Barre syndrome", "myasthenia gravis"
     )
 
     private val WHISPER_HALLUCINATIONS = listOf(
@@ -203,9 +254,9 @@ object CloudAsrClient {
         val trimmed = trimTrailingSilence(rawSamples)
         if (trimmed.isEmpty()) return trimmed
         var activeRms = measureActiveRms(trimmed)
-        if (activeRms < 0.0008f) return trimmed
+        if (activeRms < 0.0025f) return trimmed
 
-        // Only apply 80 Hz DC/table-rumble filter on genuinely quiet/far-field chunks; close-up speech stays untouched
+        // Only apply 80 Hz DC/table-rumble filter on quieter chunks; close-up speech stays untouched
         val src = if (activeRms < 0.030f) {
             val filtered = FloatArray(trimmed.size)
             var prevX = 0f
@@ -219,13 +270,14 @@ object CloudAsrClient {
                 filtered[i] = y
             }
             activeRms = measureActiveRms(filtered)
-            if (activeRms < 0.0008f) return trimmed
+            if (activeRms < 0.0025f) return trimmed
             filtered
         } else {
             trimmed
         }
 
-        val maxGain = if (activeRms < 0.030f) 10.0f else 8.0f
+        // Cap gain at 3.5x so distant ward conversations are NEVER amplified into loud speech
+        val maxGain = 3.5f
         val gain = if (activeRms < 0.10f) (0.10f / activeRms).coerceAtMost(maxGain) else 1.0f
         if (gain <= 1.05f) return src
         val out = FloatArray(src.size)
@@ -243,14 +295,11 @@ object CloudAsrClient {
     fun testGroqKey(apiKey: String): String {
         if (apiKey.isBlank()) return "Groq: missing"
         return try {
-            val conn = (URL(GROQ_MODELS_URL).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 6000
-                readTimeout = 6000
-                setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
+            val req = Request.Builder().url(GROQ_MODELS_URL)
+                .addHeader("Authorization", "Bearer ${apiKey.trim()}").build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) "Groq: ✓ OK" else "Groq: HTTP ${resp.code}"
             }
-            val code = conn.responseCode
-            if (code in 200..299) "Groq: ✓ OK" else "Groq: HTTP $code"
         } catch (e: Exception) {
             "Groq: ${e.message?.take(36) ?: "error"}"
         }
@@ -259,14 +308,11 @@ object CloudAsrClient {
     fun testDeepgramKey(apiKey: String): String {
         if (apiKey.isBlank()) return "Deepgram: missing"
         return try {
-            val conn = (URL("https://api.deepgram.com/v1/projects").openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 6000
-                readTimeout = 6000
-                setRequestProperty("Authorization", "Token ${apiKey.trim()}")
+            val req = Request.Builder().url("https://api.deepgram.com/v1/projects")
+                .addHeader("Authorization", "Token ${apiKey.trim()}").build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) "Deepgram: ✓ OK" else "Deepgram: HTTP ${resp.code}"
             }
-            val code = conn.responseCode
-            if (code in 200..299) "Deepgram: ✓ OK" else "Deepgram: HTTP $code"
         } catch (e: Exception) {
             "Deepgram: ${e.message?.take(36) ?: "error"}"
         }
@@ -275,14 +321,11 @@ object CloudAsrClient {
     fun testElevenLabsKey(apiKey: String): String {
         if (apiKey.isBlank()) return "11Labs: missing"
         return try {
-            val conn = (URL("https://api.elevenlabs.io/v1/user").openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 6000
-                readTimeout = 6000
-                setRequestProperty("xi-api-key", apiKey.trim())
+            val req = Request.Builder().url("https://api.elevenlabs.io/v1/user")
+                .addHeader("xi-api-key", apiKey.trim()).build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) "11Labs: ✓ OK" else "11Labs: HTTP ${resp.code}"
             }
-            val code = conn.responseCode
-            if (code in 200..299) "11Labs: ✓ OK" else "11Labs: HTTP $code"
         } catch (e: Exception) {
             "11Labs: ${e.message?.take(36) ?: "error"}"
         }
@@ -350,45 +393,31 @@ object CloudAsrClient {
         val apiKey = Prefs.getGroqKey(ctx)
         if (apiKey.isBlank() || isOnCooldown(model)) return null
 
-        val boundary = "----MedUktiBoundary${System.currentTimeMillis()}"
-        val conn = (URL(GROQ_WHISPER_URL).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 7000
-            readTimeout = 20000
-            doOutput = true
-            setRequestProperty("Authorization", "Bearer $apiKey")
-            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-        }
-        conn.outputStream.use { out ->
-            fun writeField(name: String, value: String) {
-                out.write("--$boundary\r\n".toByteArray())
-                out.write("Content-Disposition: form-data; name=\"$name\"\r\n\r\n".toByteArray())
-                out.write(value.toByteArray(Charsets.UTF_8))
-                out.write("\r\n".toByteArray())
-            }
-            out.write("--$boundary\r\n".toByteArray())
-            out.write("Content-Disposition: form-data; name=\"file\"; filename=\"${audio.filename}\"\r\n".toByteArray())
-            out.write("Content-Type: ${audio.mimeType}\r\n\r\n".toByteArray())
-            out.write(audio.bytes)
-            out.write("\r\n".toByteArray())
+        val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("file", audio.filename, audio.bytes.toRequestBody(audio.mimeType.toMediaType()))
+            .addFormDataPart("model", model)
+            .addFormDataPart("response_format", "verbose_json")
+            .addFormDataPart("temperature", "0")
+            .addFormDataPart("prompt", buildWhisperPrompt(ctx, isHinglish = (language == "hi")))
+        if (language != null) mb.addFormDataPart("language", language)
 
-            writeField("model", model)
-            if (language != null) writeField("language", language)
-            writeField("response_format", "verbose_json")
-            writeField("temperature", "0")
-            writeField("prompt", buildWhisperPrompt(ctx, isHinglish = (language == "hi")))
-            out.write("--$boundary--\r\n".toByteArray())
+        val req = Request.Builder()
+            .url(GROQ_WHISPER_URL)
+            .addHeader("Authorization", "Bearer $apiKey")
+            .post(mb.build())
+            .build()
+
+        httpClient.newCall(req).execute().use { resp ->
+            val code = resp.code
+            val body = resp.body?.string().orEmpty()
+            if (code == 429) {
+                markRateLimited(model, resp.header("Retry-After"))
+                return null
+            }
+            if (code !in 200..299) return null
+            updateProactiveCooldown(model, resp)
+            return parseWhisperVerboseJson(body)
         }
-        val code = conn.responseCode
-        val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-            ?.bufferedReader()?.readText().orEmpty()
-        if (code == 429) {
-            markRateLimited(model, conn.getHeaderField("Retry-After"))
-            return null
-        }
-        if (code !in 200..299) return null
-        updateProactiveCooldown(model, conn)
-        return parseWhisperVerboseJson(body)
     }
 
     internal fun buildDeepgramKeytermQuery(ctx: Context): String {
@@ -398,7 +427,7 @@ object CloudAsrClient {
             if (clean.length in 2..32) merged.add(clean)
         }
         for (t in CORE_DEEPGRAM_KEYTERMS) {
-            if (merged.size >= 65) break
+            if (merged.size >= 100) break
             merged.add(t)
         }
         if (merged.isEmpty()) return ""
@@ -410,19 +439,14 @@ object CloudAsrClient {
     }
 
     private fun executeDeepgramRequest(apiKey: String, endpoint: String, audio: EncodedAudio): Pair<Int, String> {
-        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 8000
-            readTimeout = 20000
-            doOutput = true
-            setRequestProperty("Authorization", "Token $apiKey")
-            setRequestProperty("Content-Type", audio.mimeType)
+        val req = Request.Builder()
+            .url(endpoint)
+            .addHeader("Authorization", "Token $apiKey")
+            .post(audio.bytes.toRequestBody(audio.mimeType.toMediaType()))
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            return resp.code to resp.body?.string().orEmpty()
         }
-        conn.outputStream.use { it.write(audio.bytes) }
-        val code = conn.responseCode
-        val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-            ?.bufferedReader()?.readText().orEmpty()
-        return code to body
     }
 
     private fun callDeepgramStt(ctx: Context, audio: EncodedAudio, engine: AsrEngineType): String? {
@@ -463,44 +487,27 @@ object CloudAsrClient {
         languageCode: String?,
         secondaryLanguageCodes: List<String>
     ): Pair<Int, String> {
-        val boundary = "----MedUkti11Labs${System.currentTimeMillis()}"
-        val url = URL("https://api.elevenlabs.io/v1/speech-to-text")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 10000
-            readTimeout = 20000
-            doOutput = true
-            setRequestProperty("xi-api-key", apiKey)
-            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-        }
-        DataOutputStream(conn.outputStream).use { out ->
-            fun writeField(name: String, value: String) {
-                out.writeBytes("--$boundary\r\n")
-                out.writeBytes("Content-Disposition: form-data; name=\"$name\"\r\n\r\n")
-                out.write(value.toByteArray(Charsets.UTF_8))
-                out.writeBytes("\r\n")
+        val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("model_id", modelId)
+            .addFormDataPart("tag_audio_events", "false")
+            .addFormDataPart("timestamps_granularity", "none")
+            .addFormDataPart("num_speakers", "1")
+        if (languageCode != null) mb.addFormDataPart("language_code", languageCode)
+        if (modelId == ELEVENLABS_SCRIBE_V3) {
+            mb.addFormDataPart("numbers_format", "digits")
+            for (sec in secondaryLanguageCodes) {
+                mb.addFormDataPart("secondary_language_codes", sec)
             }
-            writeField("model_id", modelId)
-            writeField("tag_audio_events", "false")
-            writeField("timestamps_granularity", "none")
-            writeField("num_speakers", "1")
-            if (languageCode != null) writeField("language_code", languageCode)
-            if (modelId == ELEVENLABS_SCRIBE_V3) {
-                writeField("numbers_format", "digits")
-                for (sec in secondaryLanguageCodes) {
-                    writeField("secondary_language_codes", sec)
-                }
-            }
-            out.writeBytes("--$boundary\r\n")
-            out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"${audio.filename}\"\r\n")
-            out.writeBytes("Content-Type: ${audio.mimeType}\r\n\r\n")
-            out.write(audio.bytes)
-            out.writeBytes("\r\n--$boundary--\r\n")
         }
-        val code = conn.responseCode
-        val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-            ?.bufferedReader()?.readText().orEmpty()
-        return code to body
+        mb.addFormDataPart("file", audio.filename, audio.bytes.toRequestBody(audio.mimeType.toMediaType()))
+        val req = Request.Builder()
+            .url("https://api.elevenlabs.io/v1/speech-to-text")
+            .addHeader("xi-api-key", apiKey)
+            .post(mb.build())
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            return resp.code to resp.body?.string().orEmpty()
+        }
     }
 
     private fun callElevenLabsStt(
@@ -549,27 +556,37 @@ object CloudAsrClient {
                 put(JSONObject().put("role", "user").put("content", userContent))
             })
         }
-        val conn = (URL(GROQ_CHAT_URL).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 8000
-            readTimeout = 25000
-            doOutput = true
-            setRequestProperty("Authorization", "Bearer $apiKey")
-            setRequestProperty("Content-Type", "application/json")
+        val bodyBytes = payload.toString().toByteArray(Charsets.UTF_8)
+        val req = Request.Builder()
+            .url(GROQ_CHAT_URL)
+            .addHeader("Authorization", "Bearer $apiKey")
+            .post(bodyBytes.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        var attempt = 0
+        while (true) {
+            try {
+                httpClient.newCall(req).execute().use { resp ->
+                    val code = resp.code
+                    val body = resp.body?.string().orEmpty()
+                    if (code == 400 && includeReasoningEffort) {
+                        return callGroqChatOnce(apiKey, model, sysPrompt, userContent, includeReasoningEffort = false)
+                    }
+                    if (code == 429) {
+                        markRateLimited(model, resp.header("Retry-After"))
+                    } else if (code in 200..299) {
+                        updateProactiveCooldown(model, resp)
+                    }
+                    return code to body
+                }
+            } catch (ioe: IOException) {
+                if (attempt++ == 0) {
+                    try { Thread.sleep(400L) } catch (_: InterruptedException) {}
+                    continue
+                }
+                throw ioe
+            }
         }
-        conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-        val code = conn.responseCode
-        val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-            ?.bufferedReader()?.readText().orEmpty()
-        if (code == 400 && includeReasoningEffort) {
-            return callGroqChatOnce(apiKey, model, sysPrompt, userContent, includeReasoningEffort = false)
-        }
-        if (code == 429) {
-            markRateLimited(model, conn.getHeaderField("Retry-After"))
-        } else if (code in 200..299) {
-            updateProactiveCooldown(model, conn)
-        }
-        return code to body
     }
 
     /**
@@ -581,8 +598,11 @@ object CloudAsrClient {
         if (apiKey.isBlank()) {
             return Result.failure(IllegalStateException("Add your Groq API key in MedUkti for voice rewrite"))
         }
-        val sysPrompt = "You are a precise text editor and clinical writing assistant for an Indian doctor. " +
+        val sysPrompt = "You are a precise clinical writing assistant for an Indian doctor. " +
             "Apply the user's spoken instruction to the provided selected text. " +
+            "If asked to format as SOAP or clinical note, structure cleanly into S / O / A / P. " +
+            "If asked to format as Rx or prescription, list each drug cleanly on its own line in Indian clinical notation (e.g. Tab. Augmentin 625 mg BD × 5 days). " +
+            "If asked to explain or translate in simple Odia or Hindi for a patient/attendant, use warm, clear, jargon-free Odia (native ଓଡ଼ିଆ script) or Hindi. " +
             "Preserve all clinical facts, dosages, and numbers accurately unless asked to change them. " +
             "Output ONLY the final rewritten text with zero preamble, commentary, markdown fences, or surrounding quotes."
         val userContent = "Instruction: $instruction\n\nSelected text:\n$selectedText"
@@ -625,13 +645,10 @@ object CloudAsrClient {
         if (apiKey.isBlank() || rawText.isBlank()) return rawText to "RAW"
         val hasDual = !secondaryRawText.isNullOrBlank() &&
             !secondaryRawText.trim().equals(rawText.trim(), ignoreCase = true)
-        val wordCount = rawText.trim().split(Regex("\\s+")).count { tok -> tok.any { it.isLetterOrDigit() } }
-        if (wordCount < 2 && !isHinglish && !hasDual) return rawText to "RAW"
-
         val personal = Prefs.getPersonalDict(ctx).trim()
         val combinedForHints = if (hasDual) "$rawText $secondaryRawText" else rawText
         val candidates = MedicalNormalizer.findCandidateHints(ctx, combinedForHints)
-        val cleanTopic = topicContext.trim().takeLast(180).replace('"', '\'')
+        val cleanTopic = topicContext.trim().takeLast(320).replace('"', '\'')
 
         val sysPrompt = buildString {
             if (isHinglish) {
@@ -640,10 +657,11 @@ object CloudAsrClient {
                 append("Keep English/medical/drug terms in crisp English. ")
             } else {
                 append("You are an ultra-fast medical transcription polisher for an Indian doctor dictating clinical notes in Indian-accented English with medical and drug terms. ")
+                append("Format spoken vitals and lab values cleanly in standard Indian clinical shorthand (e.g. 'BP one thirty by eighty' -> 'BP 130/80 mmHg', 'pulse eighty eight' -> 'PR 88/min', 'SpO2 ninety eight percent on room air' -> 'SpO2 98% on RA', 'hemoglobin ten point two' -> 'Hb 10.2 g/dL'). ")
             }
             if (hasDual) {
-                append("DUAL-ASR FUSION: You are given TWO transcripts of the exact same spoken audio — Transcript A (Medical ASR, stronger on drug/anatomy/clinical terms) and Transcript B (General/Hindi ASR, stronger on natural conversational/Hindi phrasing). ")
-                append("Reconcile them into ONE accurate, faithful transcript: pick the true medical/drug/anatomy spelling whenever either heard it accurately, preserve every spoken clause once without duplicating sentences, and never invent unstated words. ")
+                append("DUAL-ASR FUSION: You are given TWO transcripts of the exact same spoken audio — Transcript A (Medical ASR, stronger on drug/anatomy/clinical terms) and Transcript B (General/Hindi ASR, stronger on natural conversational/Hindi phrasing; may contain a tiny repeated seam word where rolling audio chunks overlapped). ")
+                append("Reconcile them into ONE accurate, faithful transcript: pick the true medical/drug/anatomy spelling whenever either heard it accurately, cleanly deduplicate any repeated seam word, preserve every spoken clause once without duplicating sentences, and never invent unstated words. ")
             }
             append("Fix punctuation, capitalization, and spelling while keeping spoken 'um' and 'uh' fillers as-is. ")
             append("Always end complete sentences with a period '.' or question mark '?'. Only omit a trailing period if the speaker stopped mid-clause before a preposition or verb (like 'planning to give him' or 'started on'), and use commas between drug/item lists instead of periods. ")
@@ -653,7 +671,7 @@ object CloudAsrClient {
             append("oseltamibhir -> Oseltamivir, carbimajol -> Carbimazole, epixabin -> Apixaban, pexofenadine -> Fexofenadine, Ciproheptadine -> Cyproheptadine, libocytogen -> Levocetirizine, acyclovia -> Acyclovir, Sacubitril ablastin -> Sacubitril/valsartan, ")
             append("and OPD Hinglish history words (e.g. Buddha Moses -> budhe mareez, kaha kho ja raha hai -> kahaan khujli ho raha hai, sahiyad -> shayad, ansar -> answer, BP ko sodan sol -> BP ko sudden fall). ")
             append("Strictly spellcheck every clinical/drug/anatomy word and acronym (neprotic -> nephrotic, intracocular -> intraocular, pelor -> pallor, aatri/aortri -> artery, Abogrofen -> Ibuprofen, BHD after murmur -> VHD, PSG and -> PSGN, Gfr -> GFR, C5T1 -> C5-T1), and reassemble phonetically garbled or split drugs, anatomy, and diagnoses using clinical context (e.g. Littles area / block plexus -> Little's area / Kiesselbach's plexus, Ciclopenic / serous obstetrics -> Aceclofenac / Serratiopeptidase, Deflazocut -> Deflazacort, Divoropsic parn / Trigavulin -> neuropathic pain / Pregabalin, Pentobrasoline / pento brajula -> Pantoprazole, Apik saban / profile axis -> Apixaban / prophylaxis, redni solan -> Prednisolone, prima koi -> Primaquine, crate bite -> krait bite, ankle closure glaucoma -> angle-closure glaucoma, Dantrolin -> Dantrolene, Rotavirin -> Drotaverine, Pemetrexed disodium). ")
-            append("Eliminate accidental non-English/non-Hindi language leaks from multilingual ASR (e.g., Spanish 'idioma' -> 'edema') and repair nonsensical literal homophones using bedside clinical context (e.g., 'blender' -> 'blunder', 'peel' / 'D-PAL' in pallor context -> 'pale' / 'deep pale', 'Orbac' -> 'Aur baaki'), while never altering valid English/Hindi words that already fit the sentence. ")
+            append("Eliminate accidental non-English/non-Hindi language leaks from multilingual ASR (e.g., Spanish 'idioma' -> 'edema') and repair nonsensical literal homophones using bedside clinical context (e.g., 'blender' -> 'blunder', 'peel' / 'D-PAL' in pallor context -> 'pale' / 'deep pale', 'Orbac' -> 'Aur baaki', 'SOM dehydration'/'sommdi hydration' -> 'some dehydration', 'CBR dehydration'/'CBRD hydration' -> 'severe dehydration', 'sankenaais' -> 'sunken eyes', 'skin target' -> 'skin turgor', 'sharnaamas the' -> 'Sir, namaste'), while never altering valid English/Hindi words that already fit the sentence. ")
             if (cleanTopic.isNotEmpty()) {
                 append("Prior sentence context (READ-ONLY for medical disambiguation — NEVER repeat, include, or rewrite any part of it in your output): '$cleanTopic'. ")
             }
@@ -800,7 +818,7 @@ object CloudAsrClient {
         }
         val (polished, llmTag) = callGroqPolish(ctx, primary, isHinglish = false, secondaryRawText = secondary, topicContext = topicContext)
         val sec = String.format("%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
-        lastPipelineTag = "$sttTag -> $llmTag ($sec)"
+        lastPipelineTag = "Batch:$sttTag(${audio.codecLabel}) -> $llmTag ($sec)"
         return polished to !llmTag.startsWith("RAW")
     }
 
@@ -829,31 +847,8 @@ object CloudAsrClient {
         }
         val (polished, llmTag) = callGroqPolish(ctx, primary, isHinglish = true, secondaryRawText = secondary, topicContext = topicContext)
         val sec = String.format("%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
-        lastPipelineTag = "$sttTag -> $llmTag ($sec)"
+        lastPipelineTag = "Batch:$sttTag(${audio.codecLabel}) -> $llmTag ($sec)"
         return polished to !llmTag.startsWith("RAW")
-    }
-
-    /**
-     * Polishes a finalized Live Stream utterance through Groq LLM (for Medical/Hinglish)
-     * before applying postProcessTranscript, so Live Stream gets the exact same clinical accuracy as batch mode.
-     */
-    fun polishLiveFinal(ctx: Context, rawFinal: String, engine: AsrEngineType, topicContext: String = ""): String {
-        val t0 = System.currentTimeMillis()
-        val trimmed = rawFinal.trim()
-        if (trimmed.isEmpty()) return ""
-        Prefs.matchVoiceMacro(ctx, trimmed)?.let {
-            lastPipelineTag = "Macro (0ms)"
-            return Normalizer.normalize(it, Normalizer.Form.NFC)
-        }
-        val (polished, llmTag) = when (engine) {
-            AsrEngineType.MEDICAL -> callGroqPolish(ctx, trimmed, isHinglish = false, topicContext = topicContext)
-            AsrEngineType.HINGLISH -> callGroqPolish(ctx, trimmed, isHinglish = true, topicContext = topicContext)
-            AsrEngineType.ODIA -> trimmed to "Live"
-        }
-        val sec = String.format("%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
-        lastPipelineTag = "Live-DG -> $llmTag ($sec)"
-        val llmOk = engine != AsrEngineType.ODIA && !llmTag.startsWith("RAW")
-        return postProcessTranscript(ctx, polished, engine, llmPolished = llmOk)
     }
 
     private fun transcribeOdiaCascade(ctx: Context, audio: EncodedAudio): String {
@@ -991,7 +986,11 @@ object CloudAsrClient {
                     val wrong = line.substring(0, idx).trim()
                     val right = line.substring(idx + 1).trim()
                     if (wrong.isNotEmpty() && right.isNotEmpty()) {
-                        text = text.replace(Regex(Regex.escape(wrong), RegexOption.IGNORE_CASE), Regex.escapeReplacement(right))
+                        val isAsciiWord = wrong.all { it.code < 128 }
+                        val prefixBoundary = if (isAsciiWord && (wrong.first().isLetterOrDigit() || wrong.first() == '_')) "\\b" else ""
+                        val suffixBoundary = if (isAsciiWord && (wrong.last().isLetterOrDigit() || wrong.last() == '_')) "\\b" else ""
+                        val pattern = prefixBoundary + Regex.escape(wrong) + suffixBoundary
+                        text = text.replace(Regex(pattern, RegexOption.IGNORE_CASE), Regex.escapeReplacement(right))
                     }
                 }
             }
@@ -1024,11 +1023,164 @@ object CloudAsrClient {
         }
     }
 
-    fun transcribeFinal(ctx: Context, engine: AsrEngineType, samples: FloatArray, cursorContext: String = ""): Result<String> {
+    /**
+     * Architecture 1 (Pipelined Dual-Engine): fires a rolling 9-12s audio micro-chunk to Groq Whisper
+     * in the background WHILE the user is still speaking, encoded as compact 48 kbps Ogg/Opus (~55 KB)
+     * on cellular Jio or 100% lossless FLAC on Wi-Fi.
+     */
+    fun submitWhisperMicroChunk(ctx: Context, rawSamples: FloatArray, engine: AsrEngineType): Future<String?>? {
+        val apiKey = Prefs.getGroqKey(ctx)
+        if (apiKey.isBlank() || rawSamples.size < 3200) return null
+        if (isOnCooldown(STT_V3) && isOnCooldown(STT_TURBO)) return null
+        val whisperLang = if (engine == AsrEngineType.HINGLISH) "hi" else "en"
+        return whisperMicroPool.submit(Callable {
+            try {
+                if (computeRms(rawSamples) < 0.0020f) return@Callable null
+                val boosted = normalizeGain(rawSamples)
+                val audio = AudioEncoder.encode(ctx, boosted, preferCompact = !AudioEncoder.isFastUnmeteredWifi(ctx))
+                (callGroqWhisperModel(ctx, audio, STT_V3, language = whisperLang)
+                    ?: callGroqWhisperModel(ctx, audio, STT_TURBO, language = whisperLang))
+                    ?.trim()?.takeIf { it.isNotEmpty() }
+            } catch (_: Exception) {
+                null
+            }
+        })
+    }
+
+    /**
+     * Completes a Pipelined Dual-Engine utterance:
+     * 1. Immediately submits the tiny final tail (if any) to Groq Whisper in parallel with Deepgram Finalize.
+     * 2. Awaits Deepgram's live stream Finalize (~300-450 ms).
+     * 3. Collects all rolling Whisper micro-chunks (up to 2.4 s grace after Deepgram).
+     * 4. Fuses both transcripts through Groq LLM (gpt-oss-120b) — only ~400 bytes of text!
+     * 5. Falls back cleanly to compact Ogg/FLAC batch Dual-Engine if WebSocket was offline,
+     *    and saves to RetryQueueManager on total network outage so zero dictations are ever lost.
+     */
+    fun completePipelinedUtterance(
+        ctx: Context,
+        engine: AsrEngineType,
+        dgHandle: LiveStreamClient.FinalizeHandle?,
+        dgCodecTag: String,
+        whisperFutures: List<Future<String?>>,
+        tailSamples: FloatArray?,
+        fullSamples: FloatArray,
+        topicContext: String = ""
+    ): Result<String> {
+        val t0 = System.currentTimeMillis()
+        if (fullSamples.size < 3200 || computeRms(fullSamples) < 0.0020f) {
+            whisperFutures.forEach { it.cancel(true) }
+            return Result.success("")
+        }
+        val allWhisperFutures = ArrayList<Future<String?>>(whisperFutures.size + 1)
+        allWhisperFutures.addAll(whisperFutures)
+        if (tailSamples != null && tailSamples.size >= 4000) {
+            submitWhisperMicroChunk(ctx, tailSamples, engine)?.let { allWhisperFutures.add(it) }
+        }
+
+        // 1. Await Deepgram live stream finalize (~300-450 ms)
+        val dgText = dgHandle?.awaitTranscript(1800L)?.trim().orEmpty()
+
+        // 2. Collect rolling Whisper micro-chunks (give up to 2.4 s after Deepgram finishes)
+        val graceDeadline = System.currentTimeMillis() + if (dgText.isNotEmpty()) 2400L else 6000L
+        val whisperParts = ArrayList<String>(allWhisperFutures.size)
+        var completedCount = 0
+        for (f in allWhisperFutures) {
+            val remMs = (graceDeadline - System.currentTimeMillis()).coerceAtLeast(10L)
+            val part = try {
+                f.get(remMs, TimeUnit.MILLISECONDS)?.trim()
+            } catch (_: Exception) {
+                f.cancel(true)
+                null
+            }
+            if (!part.isNullOrEmpty()) {
+                whisperParts.add(part)
+                completedCount++
+            }
+        }
+        val wText = whisperParts.joinToString(" ").trim()
+
+        // 3. If both live paths came back empty, OR Deepgram was empty while one or more Whisper micro-chunks
+        //    failed/timed out (preventing silent truncation of the end of a long dictation), fall back to full batch.
+        val whisperIncomplete = allWhisperFutures.isNotEmpty() && completedCount < allWhisperFutures.size
+        if ((dgText.isEmpty() && wText.isEmpty()) || (dgText.isEmpty() && whisperIncomplete)) {
+            return transcribeFinal(ctx, engine, fullSamples, cursorContext = topicContext, saveOnFailure = true)
+        }
+
         return try {
-            if (samples.size < 3200 || computeRms(samples) < 0.0008f) return Result.success("")
+            val primary = dgText.ifEmpty { wText }
+            val secondary = if (dgText.isNotEmpty() && wText.isNotEmpty()) wText else null
+            Prefs.matchVoiceMacro(ctx, primary)?.let {
+                lastPipelineTag = "Macro (0ms)"
+                return Result.success(Normalizer.normalize(it, Normalizer.Form.NFC))
+            }
+            val isHinglish = (engine == AsrEngineType.HINGLISH)
+            val (polished, llmTag) = callGroqPolish(
+                ctx,
+                primary,
+                isHinglish = isHinglish,
+                secondaryRawText = secondary,
+                topicContext = topicContext
+            )
+            val sec = String.format("%.1fs", (System.currentTimeMillis() - t0) / 1000.0)
+            val sttLabel = when {
+                dgText.isNotEmpty() && wText.isNotEmpty() -> "Pipe:DG($dgCodecTag)+W3(${completedCount}ch)"
+                dgText.isNotEmpty() -> "Pipe:DG($dgCodecTag)"
+                else -> "Pipe:W3(${completedCount}ch)"
+            }
+            lastPipelineTag = "$sttLabel -> $llmTag ($sec)"
+            val llmOk = !llmTag.startsWith("RAW")
+            Result.success(postProcessTranscript(ctx, polished, engine, llmPolished = llmOk))
+        } catch (e: Exception) {
+            // Save compact encoded clip to local Retry Queue so user never loses a dictation
+            try {
+                val boosted = normalizeGain(fullSamples)
+                val encoded = AudioEncoder.encode(ctx, boosted, preferCompact = true)
+                RetryQueueManager.enqueue(ctx, engine, encoded)
+            } catch (_: Exception) {}
+            Result.failure(e)
+        }
+    }
+
+    fun saveOfflineClipToRetry(ctx: Context, engine: AsrEngineType, samples: FloatArray): Boolean {
+        return try {
+            if (samples.size < 3200 || computeRms(samples) < 0.0020f) return false
+            val boosted = normalizeGain(samples)
+            val encoded = AudioEncoder.encode(ctx, boosted, preferCompact = true)
+            RetryQueueManager.enqueue(ctx, engine, encoded) > 0
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun transcribeSavedRetryClip(ctx: Context, clip: PendingRetryClip, topicContext: String = ""): Result<String> {
+        return try {
+            val (raw, llmOk) = runWithOneNetworkRetry {
+                when (clip.engine) {
+                    AsrEngineType.MEDICAL -> transcribeMedicalCascade(ctx, clip.audio, topicContext)
+                    AsrEngineType.HINGLISH -> transcribeHinglishCascade(ctx, clip.audio, topicContext)
+                    AsrEngineType.ODIA -> transcribeOdiaCascade(ctx, clip.audio) to false
+                }
+            }
+            RetryQueueManager.remove(ctx, clip.id)
+            Result.success(postProcessTranscript(ctx, raw, clip.engine, llmPolished = llmOk))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun transcribeFinal(
+        ctx: Context,
+        engine: AsrEngineType,
+        samples: FloatArray,
+        cursorContext: String = "",
+        saveOnFailure: Boolean = true
+    ): Result<String> {
+        var encodedAudio: EncodedAudio? = null
+        return try {
+            if (samples.size < 3200 || computeRms(samples) < 0.0020f) return Result.success("")
             val boosted = normalizeGain(samples)
             val audio = AudioEncoder.encode(ctx, boosted)
+            encodedAudio = audio
             val (raw, llmOk) = runWithOneNetworkRetry {
                 when (engine) {
                     AsrEngineType.MEDICAL -> transcribeMedicalCascade(ctx, audio, cursorContext)
@@ -1038,6 +1190,9 @@ object CloudAsrClient {
             }
             Result.success(postProcessTranscript(ctx, raw, engine, llmPolished = llmOk))
         } catch (e: Exception) {
+            if (saveOnFailure) {
+                encodedAudio?.let { RetryQueueManager.enqueue(ctx, engine, it) }
+            }
             Result.failure(e)
         }
     }

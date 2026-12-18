@@ -10,6 +10,8 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.annotation.SuppressLint
+import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -32,10 +34,14 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var tvSetupBadge: TextView
     private lateinit var tvKeyHealthSummary: TextView
+    private lateinit var btnEnableKb: View
+    private lateinit var keysDrawerContent: View
+    private lateinit var tvKeysChevron: TextView
     private lateinit var etGroqKey: EditText
     private lateinit var etDeepgramKey: EditText
     private lateinit var etElevenLabsKey: EditText
     private lateinit var tvKeyTestResult: TextView
+    private lateinit var etPersonalDict: EditText
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private val permLauncher = registerForActivityResult(
@@ -56,24 +62,24 @@ class MainActivity : AppCompatActivity() {
         }
 
         val verName = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "9.0.0"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "11.2.1"
         } catch (_: Exception) {
-            "9.0.0"
+            "11.2.1"
         }
         findViewById<TextView>(R.id.tvVersionSubtitle).text = "v$verName • Medical, Hinglish & Odia"
 
         tvSetupBadge = findViewById(R.id.tvSetupBadge)
         tvKeyHealthSummary = findViewById(R.id.tvKeyHealthSummary)
+        btnEnableKb = findViewById(R.id.btnEnableKb)
+        keysDrawerContent = findViewById(R.id.keysDrawerContent)
+        tvKeysChevron = findViewById(R.id.tvKeysChevron)
         etGroqKey = findViewById(R.id.etGroqKey)
         etDeepgramKey = findViewById(R.id.etDeepgramKey)
         etElevenLabsKey = findViewById(R.id.etElevenLabsKey)
         tvKeyTestResult = findViewById(R.id.tvKeyTestResult)
 
         val switchAutoListen = findViewById<Switch>(R.id.switchAutoListen)
-        val switchUseBtMic = findViewById<Switch>(R.id.switchUseBtMic)
-        val switchPerAppMode = findViewById<Switch>(R.id.switchPerAppMode)
-        val switchLiveStream = findViewById<Switch>(R.id.switchLiveStream)
-        val etPersonalDict = findViewById<EditText>(R.id.etPersonalDict)
+        etPersonalDict = findViewById(R.id.etPersonalDict)
         val etVoiceMacros = findViewById<EditText>(R.id.etVoiceMacros)
         val etTestSandbox = findViewById<EditText>(R.id.etTestSandbox)
 
@@ -82,16 +88,23 @@ class MainActivity : AppCompatActivity() {
         etElevenLabsKey.setText(Prefs.getElevenLabsKey(this))
         etPersonalDict.setText(Prefs.getPersonalDict(this))
         etVoiceMacros.setText(Prefs.getVoiceMacros(this))
+        enableNestedScroll(etTestSandbox)
+        enableNestedScroll(etPersonalDict)
+        enableNestedScroll(etVoiceMacros)
         switchAutoListen.isChecked = Prefs.isAutoListen(this)
-        switchUseBtMic.isChecked = Prefs.isUseBtMic(this)
-        switchPerAppMode.isChecked = Prefs.isPerAppMode(this)
-        switchLiveStream.isChecked = Prefs.isLiveStream(this)
         switchAutoListen.setOnCheckedChangeListener { _, checked -> Prefs.setAutoListen(this, checked) }
-        switchUseBtMic.setOnCheckedChangeListener { _, checked -> Prefs.setUseBtMic(this, checked) }
-        switchPerAppMode.setOnCheckedChangeListener { _, checked -> Prefs.setPerAppMode(this, checked) }
-        switchLiveStream.setOnCheckedChangeListener { _, checked -> Prefs.setLiveStream(this, checked) }
 
-        findViewById<View>(R.id.btnEnableKb).setOnClickListener {
+        // Auto-expand API Keys drawer ONLY if no key is saved yet; otherwise keep home screen clean!
+        val hasAnyKey = Prefs.getGroqKey(this).isNotBlank() ||
+            Prefs.getDeepgramKey(this).isNotBlank() ||
+            Prefs.getElevenLabsKey(this).isNotBlank()
+        setKeysDrawerExpanded(!hasAnyKey)
+
+        findViewById<View>(R.id.btnToggleKeysDrawer).setOnClickListener {
+            setKeysDrawerExpanded(keysDrawerContent.visibility != View.VISIBLE)
+        }
+
+        btnEnableKb.setOnClickListener {
             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
         }
         findViewById<View>(R.id.btnPickKb).setOnClickListener {
@@ -157,22 +170,45 @@ class MainActivity : AppCompatActivity() {
             Prefs.setDeepgramKey(this, etDeepgramKey.text.toString())
             Prefs.setElevenLabsKey(this, etElevenLabsKey.text.toString())
             Prefs.setAutoListen(this, switchAutoListen.isChecked)
-            Prefs.setUseBtMic(this, switchUseBtMic.isChecked)
-            Prefs.setPerAppMode(this, switchPerAppMode.isChecked)
-            Prefs.setLiveStream(this, switchLiveStream.isChecked)
             Prefs.setPersonalDict(this, etPersonalDict.text.toString())
             Prefs.setVoiceMacros(this, etVoiceMacros.text.toString())
             requestNeededPermissions()
             updateStatus()
-            Toast.makeText(this, "Settings saved!", Toast.LENGTH_SHORT).show()
+            if (Prefs.getGroqKey(this).isNotBlank() || Prefs.getDeepgramKey(this).isNotBlank()) {
+                setKeysDrawerExpanded(false)
+            }
+            Toast.makeText(this, "Saved!", Toast.LENGTH_SHORT).show()
         }
 
         requestNeededPermissions()
         updateStatus()
     }
 
+    @SuppressLint("ClickableViewAccessibility")
+    private fun enableNestedScroll(et: EditText) {
+        et.setOnTouchListener { v, event ->
+            if (v.canScrollVertically(-1) || v.canScrollVertically(1)) {
+                v.parent?.requestDisallowInterceptTouchEvent(
+                    event.action != MotionEvent.ACTION_UP && event.action != MotionEvent.ACTION_CANCEL
+                )
+            }
+            false
+        }
+    }
+
+    private fun setKeysDrawerExpanded(expanded: Boolean) {
+        keysDrawerContent.visibility = if (expanded) View.VISIBLE else View.GONE
+        tvKeysChevron.text = if (expanded) "▴" else "▾"
+    }
+
     override fun onResume() {
         super.onResume()
+        if (!etPersonalDict.hasFocus()) {
+            val latestFixes = Prefs.getPersonalDict(this)
+            if (etPersonalDict.text.toString() != latestFixes) {
+                etPersonalDict.setText(latestFixes)
+            }
+        }
         updateStatus()
     }
 
@@ -203,7 +239,7 @@ class MainActivity : AppCompatActivity() {
                 .setMessage("You already have a $label key saved. Overwrite it with clipboard text?")
                 .setPositiveButton("Replace") { _, _ ->
                     target.setText(text)
-                    Toast.makeText(this, "$label key replaced (tap Save Settings)", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "$label key replaced (tap Save)", Toast.LENGTH_SHORT).show()
                 }
                 .setNegativeButton("Keep Existing", null)
                 .show()
@@ -232,6 +268,7 @@ class MainActivity : AppCompatActivity() {
             val dOk = Prefs.getDeepgramKey(this@MainActivity).isNotBlank()
             val eOk = Prefs.getElevenLabsKey(this@MainActivity).isNotBlank()
             tvKeyHealthSummary.text = "Groq ${if (gOk) "✓" else "—"}  •  Deepgram ${if (dOk) "✓" else "—"}  •  11Labs ${if (eOk) "✓" else "—"}"
+            btnEnableKb.visibility = if (imeOk) View.GONE else View.VISIBLE
             val keyOk = gOk || dOk || eOk
 
             when {
