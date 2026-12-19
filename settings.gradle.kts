@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "Zip2Apk"
+rootProject.name = "MedUkti"
 include(":app")
