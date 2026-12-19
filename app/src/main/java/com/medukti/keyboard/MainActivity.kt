@@ -10,11 +10,13 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
-import android.annotation.SuppressLint
-import android.view.MotionEvent
+import android.text.InputType
+import android.view.Gravity
 import android.view.View
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -41,7 +43,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etDeepgramKey: EditText
     private lateinit var etElevenLabsKey: EditText
     private lateinit var tvKeyTestResult: TextView
-    private lateinit var etPersonalDict: EditText
+    private lateinit var switchAutoListen: Switch
+    private lateinit var tvPersonalFixesHeader: TextView
+    private lateinit var tvPersonalDictPreview: TextView
+    private lateinit var tvMacrosHeader: TextView
+    private lateinit var tvVoiceMacrosPreview: TextView
+    private lateinit var etQuickWrong: EditText
+    private lateinit var etQuickRight: EditText
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private val permLauncher = registerForActivityResult(
@@ -54,19 +62,19 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        val rootScroll = findViewById<View>(R.id.rootScroll)
-        ViewCompat.setOnApplyWindowInsetsListener(rootScroll) { v, insets ->
+        val rootContainer = findViewById<View>(R.id.rootContainer)
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
             v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
         }
 
         val verName = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "11.3.0"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "11.4.1"
         } catch (_: Exception) {
-            "11.3.0"
+            "11.4.1"
         }
-        findViewById<TextView>(R.id.tvVersionSubtitle).text = "v$verName • Medical, Hinglish & Odia"
+        findViewById<TextView>(R.id.tvVersionSubtitle).text = "v$verName • Medical, Hindi & Odia"
 
         tvSetupBadge = findViewById(R.id.tvSetupBadge)
         tvKeyHealthSummary = findViewById(R.id.tvKeyHealthSummary)
@@ -77,22 +85,72 @@ class MainActivity : AppCompatActivity() {
         etDeepgramKey = findViewById(R.id.etDeepgramKey)
         etElevenLabsKey = findViewById(R.id.etElevenLabsKey)
         tvKeyTestResult = findViewById(R.id.tvKeyTestResult)
-
-        val switchAutoListen = findViewById<Switch>(R.id.switchAutoListen)
-        etPersonalDict = findViewById(R.id.etPersonalDict)
-        val etVoiceMacros = findViewById<EditText>(R.id.etVoiceMacros)
+        switchAutoListen = findViewById(R.id.switchAutoListen)
+        tvPersonalFixesHeader = findViewById(R.id.tvPersonalFixesHeader)
+        tvPersonalDictPreview = findViewById(R.id.tvPersonalDictPreview)
+        tvMacrosHeader = findViewById(R.id.tvMacrosHeader)
+        tvVoiceMacrosPreview = findViewById(R.id.tvVoiceMacrosPreview)
+        etQuickWrong = findViewById(R.id.etQuickWrong)
+        etQuickRight = findViewById(R.id.etQuickRight)
         val etTestSandbox = findViewById<EditText>(R.id.etTestSandbox)
 
         etGroqKey.setText(Prefs.getGroqKey(this))
         etDeepgramKey.setText(Prefs.getDeepgramKey(this))
         etElevenLabsKey.setText(Prefs.getElevenLabsKey(this))
-        etPersonalDict.setText(Prefs.getPersonalDict(this))
-        etVoiceMacros.setText(Prefs.getVoiceMacros(this))
-        enableNestedScroll(etTestSandbox)
-        enableNestedScroll(etPersonalDict)
-        enableNestedScroll(etVoiceMacros)
         switchAutoListen.isChecked = Prefs.isAutoListen(this)
         switchAutoListen.setOnCheckedChangeListener { _, checked -> Prefs.setAutoListen(this, checked) }
+        refreshFixesAndMacrosPreviews()
+
+        val addQuickFixAction = {
+            val w = etQuickWrong.text.toString().trim()
+            val r = etQuickRight.text.toString().trim()
+            if (w.isEmpty() || r.isEmpty()) {
+                Toast.makeText(this, "Enter both Wrong and Right words", Toast.LENGTH_SHORT).show()
+            } else {
+                Prefs.appendPersonalFix(this, w, r)
+                etQuickWrong.setText("")
+                etQuickRight.setText("")
+                etQuickWrong.clearFocus()
+                etQuickRight.clearFocus()
+                refreshFixesAndMacrosPreviews()
+                Toast.makeText(this, "Saved: $w → $r", Toast.LENGTH_SHORT).show()
+            }
+        }
+        findViewById<View>(R.id.btnQuickAddFix).setOnClickListener { addQuickFixAction() }
+        etQuickRight.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                addQuickFixAction()
+                true
+            } else false
+        }
+
+        val openPersonalFixesEditor = View.OnClickListener {
+            openFullTextEditorDialog(
+                title = "Personal Fixes (wrong = right)",
+                hint = "pink colour = painkiller\nparotiditis = parotitis",
+                initialText = Prefs.getPersonalDict(this)
+            ) { updated ->
+                Prefs.setPersonalDict(this, updated)
+                refreshFixesAndMacrosPreviews()
+                Toast.makeText(this, "Personal Fixes saved!", Toast.LENGTH_SHORT).show()
+            }
+        }
+        findViewById<View>(R.id.btnEditPersonalFixes).setOnClickListener(openPersonalFixesEditor)
+        tvPersonalDictPreview.setOnClickListener(openPersonalFixesEditor)
+
+        val openMacrosEditor = View.OnClickListener {
+            openFullTextEditorDialog(
+                title = "Clinical Macros (trigger = expansion)",
+                hint = "ward round = Subjective:\\nVitals: ...",
+                initialText = Prefs.getVoiceMacros(this)
+            ) { updated ->
+                Prefs.setVoiceMacros(this, updated)
+                refreshFixesAndMacrosPreviews()
+                Toast.makeText(this, "Clinical Macros saved!", Toast.LENGTH_SHORT).show()
+            }
+        }
+        findViewById<View>(R.id.btnEditVoiceMacros).setOnClickListener(openMacrosEditor)
+        tvVoiceMacrosPreview.setOnClickListener(openMacrosEditor)
 
         // Auto-expand API Keys drawer ONLY if no key is saved yet; otherwise keep home screen clean!
         val hasAnyKey = Prefs.getGroqKey(this).isNotBlank() ||
@@ -139,11 +197,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<View>(R.id.btnBackupAll).setOnClickListener {
-            Prefs.setGroqKey(this, etGroqKey.text.toString())
-            Prefs.setDeepgramKey(this, etDeepgramKey.text.toString())
-            Prefs.setElevenLabsKey(this, etElevenLabsKey.text.toString())
-            Prefs.setPersonalDict(this, etPersonalDict.text.toString())
-            Prefs.setVoiceMacros(this, etVoiceMacros.text.toString())
+            persistKeysAndToggles()
             val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("MedUkti Backup", Prefs.exportAllBundle(this)))
             Toast.makeText(this, "Keys + Fixes + Macros copied to clipboard!", Toast.LENGTH_SHORT).show()
@@ -156,8 +210,7 @@ class MainActivity : AppCompatActivity() {
                 etGroqKey.setText(Prefs.getGroqKey(this))
                 etDeepgramKey.setText(Prefs.getDeepgramKey(this))
                 etElevenLabsKey.setText(Prefs.getElevenLabsKey(this))
-                etPersonalDict.setText(Prefs.getPersonalDict(this))
-                etVoiceMacros.setText(Prefs.getVoiceMacros(this))
+                refreshFixesAndMacrosPreviews()
                 updateStatus()
                 Toast.makeText(this, "Restored keys + Fixes + Macros!", Toast.LENGTH_SHORT).show()
             } else {
@@ -166,12 +219,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<View>(R.id.btnSaveStart).setOnClickListener {
-            Prefs.setGroqKey(this, etGroqKey.text.toString())
-            Prefs.setDeepgramKey(this, etDeepgramKey.text.toString())
-            Prefs.setElevenLabsKey(this, etElevenLabsKey.text.toString())
-            Prefs.setAutoListen(this, switchAutoListen.isChecked)
-            Prefs.setPersonalDict(this, etPersonalDict.text.toString())
-            Prefs.setVoiceMacros(this, etVoiceMacros.text.toString())
+            val pendingW = etQuickWrong.text.toString().trim()
+            val pendingR = etQuickRight.text.toString().trim()
+            if (pendingW.isNotEmpty() && pendingR.isNotEmpty()) {
+                Prefs.appendPersonalFix(this, pendingW, pendingR)
+                etQuickWrong.setText("")
+                etQuickRight.setText("")
+                refreshFixesAndMacrosPreviews()
+            }
+            persistKeysAndToggles()
             requestNeededPermissions()
             updateStatus()
             if (Prefs.getGroqKey(this).isNotBlank() || Prefs.getDeepgramKey(this).isNotBlank()) {
@@ -184,16 +240,83 @@ class MainActivity : AppCompatActivity() {
         updateStatus()
     }
 
-    @SuppressLint("ClickableViewAccessibility")
-    private fun enableNestedScroll(et: EditText) {
-        et.setOnTouchListener { v, event ->
-            if (v.canScrollVertically(-1) || v.canScrollVertically(1)) {
-                v.parent?.requestDisallowInterceptTouchEvent(
-                    event.action != MotionEvent.ACTION_UP && event.action != MotionEvent.ACTION_CANCEL
-                )
-            }
-            false
+    private fun persistKeysAndToggles() {
+        Prefs.setGroqKey(this, etGroqKey.text.toString())
+        Prefs.setDeepgramKey(this, etDeepgramKey.text.toString())
+        Prefs.setElevenLabsKey(this, etElevenLabsKey.text.toString())
+        Prefs.setAutoListen(this, switchAutoListen.isChecked)
+    }
+
+    private fun refreshFixesAndMacrosPreviews() {
+        val fixLines = Prefs.getPersonalDict(this).lines().map { it.trim() }.filter { it.isNotEmpty() }
+        tvPersonalFixesHeader.text = if (fixLines.isEmpty()) "PERSONAL FIXES" else "PERSONAL FIXES (${fixLines.size})"
+        tvPersonalDictPreview.text = if (fixLines.isEmpty()) {
+            "No personal fixes yet — add one above."
+        } else {
+            // Show newest rules at top for quick verification
+            fixLines.asReversed().take(4).joinToString("\n")
         }
+
+        val macroLines = Prefs.getVoiceMacros(this).lines().map { it.trim() }.filter { it.isNotEmpty() }
+        tvMacrosHeader.text = if (macroLines.isEmpty()) {
+            "CLINICAL MACROS (say \"insert trigger\")"
+        } else {
+            "CLINICAL MACROS (${macroLines.size})"
+        }
+        tvVoiceMacrosPreview.text = if (macroLines.isEmpty()) {
+            "Tap Edit All to add clinical macros."
+        } else {
+            macroLines.take(4).joinToString("\n")
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun openFullTextEditorDialog(
+        title: String,
+        hint: String,
+        initialText: String,
+        onSave: (String) -> Unit
+    ) {
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0B0E14"))
+            setPadding(dp(16), dp(14), dp(16), dp(12))
+        }
+        val tvTitle = TextView(this).apply {
+            text = title
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            setPadding(0, 0, 0, dp(10))
+        }
+        val editor = EditText(this).apply {
+            setText(initialText)
+            setSelection(initialText.length)
+            this.hint = hint
+            setHintTextColor(Color.parseColor("#6E7681"))
+            setTextColor(Color.WHITE)
+            textSize = 13.5f
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            isVerticalScrollBarEnabled = true
+            setBackgroundResource(R.drawable.bg_input_dark)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.42f).toInt().coerceAtLeast(dp(240))
+            )
+        }
+        wrapper.addView(tvTitle)
+        wrapper.addView(editor)
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(wrapper)
+            .setPositiveButton("Save") { _, _ ->
+                onSave(editor.text.toString())
+            }
+            .setNegativeButton("Cancel", null)
+            .create()
+        dialog.show()
     }
 
     private fun setKeysDrawerExpanded(expanded: Boolean) {
@@ -203,13 +326,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (!etPersonalDict.hasFocus()) {
-            val latestFixes = Prefs.getPersonalDict(this)
-            if (etPersonalDict.text.toString() != latestFixes) {
-                etPersonalDict.setText(latestFixes)
-            }
-        }
+        refreshFixesAndMacrosPreviews()
         updateStatus()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        persistKeysAndToggles()
     }
 
     override fun onDestroy() {

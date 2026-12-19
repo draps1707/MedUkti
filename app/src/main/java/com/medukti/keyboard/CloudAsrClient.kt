@@ -661,7 +661,7 @@ object CloudAsrClient {
         val sysPrompt = buildString {
             if (isHinglish) {
                 append("STRICT RULE #1 (DEVANAGARI HINDI + ENGLISH MEDICAL — NO TRANSLATION, NO ROMANIZATION): Keep ALL spoken Hindi words in natural, clean Devanagari script (e.g. 'Sir, हम Ringer's lactate दे सकते हैं या फिर 3% NS नहीं देंगे। Tolvaptan tablet दे सकते हैं या फिर बस normal saline से काम चलेगा।'). NEVER translate Hindi words into English, and NEVER Romanize Hindi words into Latin letters (no 'hum nahi denge', no 'we will not give'). ")
-                append("CRITICAL CLINICAL RULE #2: Write ALL spoken English words, medical/clinical terms, drugs, ECG terms, numbers, and units in exact English spelling—repairing ASR slips and Devanagari-transliterated English medical terms using clinical context (e.g. Sarah -> Sir, ringer lacted -> Ringer's lactate, 3% MS -> 3% NS, stall भारतन -> Tolvaptan, normal साला -> normal saline, Hepaticen kapadbati / hepatic incability -> hepatic encephalopathy, tdius -> TDS, sirup / sirap -> syrup, आल्प्राजलाम -> Alprazolam, टी-वेब -> T-wave, यू वेव / UAB -> U wave, डायूरेटिक्स -> diuretics, लैक्टुलोज़ -> Lactulose, थियामिन -> thiamine). ")
+                append("CRITICAL CLINICAL RULE #2: Write ALL spoken English words, medical/clinical terms, drugs, ECG terms, numbers, and units in exact English spelling—repairing ASR slips and Devanagari-transliterated English medical terms using clinical context (e.g. Sarah -> Sir, ringer lacted -> Ringer's lactate, 3% MS -> 3% NS, stall भारतन -> Tolvaptan, normal साला -> normal saline, Hepaticen kapadbati / hepatic incability -> hepatic encephalopathy, tdius -> TDS, sirup / sirap -> syrup, pink colour -> painkiller, parotiditis -> parotitis, आल्प्राजलाम -> Alprazolam, टी-वेब -> T-wave, यू वेव / UAB -> U wave, डायूरेटिक्स -> diuretics, लैक्टुलोज़ -> Lactulose, थियामिन -> thiamine). ")
             } else {
                 append("You are an ultra-fast medical transcription polisher for an Indian doctor dictating clinical notes in Indian-accented English with medical and drug terms. ")
                 append("Format spoken vitals and lab values cleanly in standard Indian clinical shorthand (e.g. 'BP one thirty by eighty' -> 'BP 130/80 mmHg', 'pulse eighty eight' -> 'PR 88/min', 'SpO2 ninety eight percent on room air' -> 'SpO2 98% on RA', 'hemoglobin ten point two' -> 'Hb 10.2 g/dL'). ")
@@ -916,7 +916,7 @@ object CloudAsrClient {
                 capNext = false
             } else {
                 sb.append(ch)
-                if (ch == '?' || ch == '!' || ch == '\n') {
+                if (ch == '?' || ch == '!' || ch == '।' || ch == '\n') {
                     capNext = true
                 } else if (ch == '.') {
                     val wordBefore = input.substring(0, i).takeLastWhile { it.isLetter() }.lowercase()
