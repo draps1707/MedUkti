@@ -36,14 +36,19 @@ class LiveStreamClient(
         private val lock: Any,
         private val wasOpus: Boolean,
         private val sentFrames: Int,
-        private val onSilentOpusFailure: () -> Unit
+        private val onSilentOpusFailure: () -> Unit,
+        private val onTimeoutCleanup: () -> Unit
     ) {
-        fun awaitTranscript(timeoutMs: Long = 1800L): String {
-            try {
+        fun awaitTranscript(timeoutMs: Long = 1500L): String {
+            val completed = try {
                 latch.await(timeoutMs, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
+                false
             }
             val result = synchronized(lock) {
+                if (!completed) {
+                    onTimeoutCleanup()
+                }
                 segments.joinToString(" ").trim()
             }
             // Self-verifying Opus guard: if >2.0s of Opus frames yielded zero text, disable Opus WS for session
@@ -239,6 +244,7 @@ class LiveStreamClient(
         val latch = CountDownLatch(1)
         val sent = framesSentInUtterance.getAndSet(0)
         val snapshot: MutableList<String>
+        var pendingEntry: PendingFinalize? = null
         synchronized(stateLock) {
             snapshot = currentSegments
             currentSegments = ArrayList()
@@ -255,11 +261,14 @@ class LiveStreamClient(
                     } catch (_: Exception) {
                     }
                 }
-                pendingFinalizes.addLast(PendingFinalize(snapshot, latch))
+                val entry = PendingFinalize(snapshot, latch)
+                pendingEntry = entry
+                pendingFinalizes.addLast(entry)
                 try {
                     ws.send("""{"type":"Finalize"}""")
                 } catch (_: Exception) {
-                    pendingFinalizes.pollLast()
+                    pendingFinalizes.remove(entry)
+                    pendingEntry = null
                     latch.countDown()
                 }
             } else {
@@ -275,6 +284,9 @@ class LiveStreamClient(
             onSilentOpusFailure = {
                 sessionOpusAllowed.set(false)
                 finishAndClose()
+            },
+            onTimeoutCleanup = {
+                pendingEntry?.let { pendingFinalizes.remove(it) }
             }
         )
     }

@@ -801,13 +801,6 @@ class MedUktiImeService : InputMethodService() {
         }
     }
 
-    private fun commitQuickToken(token: String) {
-        val ic = currentInputConnection ?: return
-        ic.finishComposingText()
-        ic.commitText(token, 1)
-        lastCommittedLen = token.length
-    }
-
     private fun performBackspace() {
         val ic = currentInputConnection ?: return
         ic.finishComposingText()
@@ -889,6 +882,7 @@ class MedUktiImeService : InputMethodService() {
                 val now = System.currentTimeMillis()
                 if (fp.length >= 12 && fp == lastCommittedFingerprint && (now - lastCommittedAtMs) < 15_000L) {
                     if (replaceComposing) {
+                        currentComposingPreview = ""
                         currentInputConnection?.setComposingText("", 1)
                         currentInputConnection?.finishComposingText()
                     }
@@ -1128,6 +1122,7 @@ class MedUktiImeService : InputMethodService() {
                     }.onFailure { err ->
                         if (shouldReplaceComposing) {
                             mainHandler.post {
+                                currentComposingPreview = ""
                                 currentInputConnection?.setComposingText("", 1)
                                 currentInputConnection?.finishComposingText()
                             }
@@ -1258,6 +1253,7 @@ class MedUktiImeService : InputMethodService() {
 
                 // Adaptive Ambient Room Noise Floor (Always-On Ward Shield Near-Field SNR Gate)
                 var ambientFloorEma = 0.0030f
+                var lastIdleReconnectMs = 0L
 
                 fun dispatchUtterance(targetEngine: AsrEngineType) {
                     if (speechLen >= 4800 && activeSpeechFrames >= 4) {
@@ -1353,6 +1349,16 @@ class MedUktiImeService : InputMethodService() {
                     micAnimView?.updateAudioLevel(rms, isSpeechFrame)
 
                     if (!inSpeech) {
+                        // Proactively reconnect a dropped Deepgram WS while idle (throttled every 4s) so inline preview is instant
+                        if (curEngine != AsrEngineType.ODIA && !hasSelectionAtStart &&
+                            (streamClient == null || streamClient?.isAlive() != true)
+                        ) {
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastIdleReconnectMs >= 4000L && CloudAsrClient.isNetworkAvailable(this@MedUktiImeService)) {
+                                lastIdleReconnectMs = nowMs
+                                openPipelinedStream(curEngine)
+                            }
+                        }
                         // Keep WebSocket warm with 22-byte KeepAlive during silence (zero ward audio streamed!)
                         streamClient?.maybeSendKeepAlive()
                         val slot = if (preRollCount < preRollSlots) {

@@ -69,6 +69,13 @@ object CloudAsrClient {
             .build()
     }
 
+    // Fast-failover LLM polisher client (shares HTTP/2 pool, 6s read timeout so peak-hour 120B stalls fail over immediately to 20B/Qwen)
+    private val fastLlmClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .readTimeout(6, TimeUnit.SECONDS)
+            .build()
+    }
+
     @Volatile private var lastPrewarmMs = 0L
 
     /**
@@ -361,8 +368,9 @@ object CloudAsrClient {
                 val seg = segs.optJSONObject(i) ?: continue
                 val noSpeech = seg.optDouble("no_speech_prob", 0.0)
                 val avgLogProb = seg.optDouble("avg_logprob", 0.0)
+                val compRatio = seg.optDouble("compression_ratio", 1.0)
                 val segText = seg.optString("text", "").trim()
-                if (segText.isEmpty() || noSpeech > 0.80 || avgLogProb < -1.85) continue
+                if (segText.isEmpty() || noSpeech > 0.65 || avgLogProb < -1.15 || compRatio > 2.4) continue
                 val normCur = segText.lowercase().replace(Regex("[^a-z0-9\\u0900-\\u097F\\s]"), "").trim()
                 if (normCur.isEmpty()) continue
                 var isDup = false
@@ -574,7 +582,7 @@ object CloudAsrClient {
         var attempt = 0
         while (true) {
             try {
-                httpClient.newCall(req).execute().use { resp ->
+                fastLlmClient.newCall(req).execute().use { resp ->
                     val code = resp.code
                     val body = resp.body?.string().orEmpty()
                     if (code == 400 && includeReasoningEffort) {
@@ -587,9 +595,12 @@ object CloudAsrClient {
                     }
                     return code to body
                 }
+            } catch (ste: java.net.SocketTimeoutException) {
+                // Fail over immediately to next fast model (gpt-oss-20b / qwen3.8-27b) instead of stalling 12+ seconds
+                throw ste
             } catch (ioe: IOException) {
                 if (attempt++ == 0) {
-                    try { Thread.sleep(400L) } catch (_: InterruptedException) {}
+                    try { Thread.sleep(250L) } catch (_: InterruptedException) {}
                     continue
                 }
                 throw ioe
@@ -661,7 +672,8 @@ object CloudAsrClient {
         val sysPrompt = buildString {
             if (isHinglish) {
                 append("STRICT RULE #1 (DEVANAGARI HINDI + ENGLISH MEDICAL — NO TRANSLATION, NO ROMANIZATION): Keep ALL spoken Hindi words in natural, clean Devanagari script (e.g. 'Sir, हम Ringer's lactate दे सकते हैं या फिर 3% NS नहीं देंगे। Tolvaptan tablet दे सकते हैं या फिर बस normal saline से काम चलेगा।'). NEVER translate Hindi words into English, and NEVER Romanize Hindi words into Latin letters (no 'hum nahi denge', no 'we will not give'). ")
-                append("CRITICAL CLINICAL RULE #2: Write ALL spoken English words, medical/clinical terms, drugs, ECG terms, numbers, and units in exact English spelling—repairing ASR slips and Devanagari-transliterated English medical terms using clinical context (e.g. Sarah -> Sir, ringer lacted -> Ringer's lactate, 3% MS -> 3% NS, stall भारतन -> Tolvaptan, normal साला -> normal saline, Hepaticen kapadbati / hepatic incability -> hepatic encephalopathy, tdius -> TDS, sirup / sirap -> syrup, pink colour -> painkiller, parotiditis -> parotitis, आल्प्राजलाम -> Alprazolam, टी-वेब -> T-wave, यू वेव / UAB -> U wave, डायूरेटिक्स -> diuretics, लैक्टुलोज़ -> Lactulose, थियामिन -> thiamine). ")
+                append("CRITICAL CLINICAL RULE #2: Write ALL spoken English words, medical/clinical terms, drugs, ECG terms, numbers, and units in exact English spelling—NEVER write English or clinical words phonetically in Devanagari (e.g. बीपी -> BP, टोन/बॉल/पावर -> tone/bulk/power, हीमोग्लोबिन ब्रेडडाउन -> hemoglobin breakdown, एक नाप लेने -> एक nap लेने). Repair Indian-ward ASR slips using clinical context: known के सब -> known case of, side cellulitis -> शायद cellulitis, हाथ पे थंडे -> हाथ पैर ठंडे, flocculose -> floccules, गुज़ गया -> घुस गया, सायद -> शायद, एक भी हो सकता है acute kidney injury -> AKI भी हो सकता है, acute kidney injury, Sarah -> Sir, ringer lacted -> Ringer's lactate, 3% MS -> 3% NS, stall भारतन -> Tolvaptan, normal साला -> normal saline, Hepaticen kapadbati / hepatic incability -> hepatic encephalopathy, tdius -> TDS, sirup / sirap -> syrup, pink colour -> painkiller, parotiditis -> parotitis, आल्प्राजलाम -> Alprazolam, टी-वेब -> T-wave, यू वेव / UAB -> U wave, डायूरेटिक्स -> diuretics, लैक्टुलोज़ -> Lactulose, थियामिन -> thiamine. ")
+                append("HINDI PUNCTUATION RULE: End complete Hindi sentences with '।' (never mix '.' after Hindi words like 'है.' or 'था.'). NEVER insert '।' or '.' after trailing Hindi connectors when the speaker paused mid-thought (e.g. 'उसके बाद', 'और', 'लेकिन', 'मतलब', 'कि', 'तो', 'या फिर'). ")
             } else {
                 append("You are an ultra-fast medical transcription polisher for an Indian doctor dictating clinical notes in Indian-accented English with medical and drug terms. ")
                 append("Format spoken vitals and lab values cleanly in standard Indian clinical shorthand (e.g. 'BP one thirty by eighty' -> 'BP 130/80 mmHg', 'pulse eighty eight' -> 'PR 88/min', 'SpO2 ninety eight percent on room air' -> 'SpO2 98% on RA', 'hemoglobin ten point two' -> 'Hb 10.2 g/dL'). ")
@@ -981,6 +993,8 @@ object CloudAsrClient {
         if (engine == AsrEngineType.HINGLISH) {
             // Preserve Devanagari Hindi + English Medical side-by-side; strip only unrelated foreign scripts
             val mixedClean = text.replace(Regex("[^\\u0000-\\u024F\\u0900-\\u097F\\s.,?!:;/'\"()\\-+%°|।]+"), " ")
+                .replace(Regex("([\\u0900-\\u097F])\\.(?=\\s|$)"), "$1।")
+                .replace(Regex("।(?=\\S)"), "। ")
                 .replace(Regex("[ \t]{2,}"), " ").trim()
             if (mixedClean.isEmpty()) return ""
             text = capitalizeSentences(mixedClean)
@@ -1081,7 +1095,7 @@ object CloudAsrClient {
     ): Result<String> {
         val t0 = System.currentTimeMillis()
         // 1. Await Deepgram live stream finalize FIRST so live speech is NEVER discarded by a soft-voice RMS check
-        val dgText = dgHandle?.awaitTranscript(1800L)?.trim().orEmpty()
+        val dgText = dgHandle?.awaitTranscript(1500L)?.trim().orEmpty()
         if (dgText.isEmpty() && (fullSamples.size < 3200 || measureActiveRms(fullSamples) < 0.0012f)) {
             whisperFutures.forEach { it.cancel(true) }
             return Result.success("")
@@ -1092,8 +1106,8 @@ object CloudAsrClient {
             submitWhisperMicroChunk(ctx, tailSamples, engine)?.let { allWhisperFutures.add(it) }
         }
 
-        // 2. Collect rolling Whisper micro-chunks (give up to 2.4 s after Deepgram finishes)
-        val graceDeadline = System.currentTimeMillis() + if (dgText.isNotEmpty()) 2400L else 6000L
+        // 2. Collect rolling Whisper micro-chunks (fast 2.0s grace after DG, or 3.2s if DG empty)
+        val graceDeadline = System.currentTimeMillis() + if (dgText.isNotEmpty()) 2000L else 3200L
         val whisperParts = ArrayList<String>(allWhisperFutures.size)
         var completedCount = 0
         for (f in allWhisperFutures) {

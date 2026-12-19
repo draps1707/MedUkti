@@ -55,7 +55,7 @@
                             android:id="@+id/tvVersionSubtitle"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="v11.4.1 • Medical, Hindi &amp; Odia"
+                            android:text="v11.4.2 • Medical, Hindi &amp; Odia"
                             android:textColor="#9AA5B4"
                             android:textSize="12sp" />
                     </LinearLayout>
